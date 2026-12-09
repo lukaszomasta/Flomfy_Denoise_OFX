@@ -262,10 +262,14 @@ static void grad(const Img& t, Img& gx, Img& gy) {
     });
 }
 
+// A sample position held to [lo, hi]; NaN goes to lo (as fminf / fmaxf on the GPU), so it can't index
+// outside the frame.
+static inline float clamp_pos(float v, float lo, float hi) { return std::fmin(std::fmax(v, lo), hi); }
+
 // Bilinear sample with the coordinate clamped to the frame (grid_sample, border, align_corners=False).
 static inline float sample_border(const float* p, int w, int h, float sx, float sy) {
-    sx = std::clamp(sx, 0.f, float(w - 1));
-    sy = std::clamp(sy, 0.f, float(h - 1));
+    sx = clamp_pos(sx, 0.f, float(w - 1));
+    sy = clamp_pos(sy, 0.f, float(h - 1));
     int x0 = int(sx), y0 = int(sy);
     int x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
     float fx = sx - x0, fy = sy - y0;
@@ -309,7 +313,7 @@ static Img warp_cubic(const Img& img, const Img& flow, Img* inside) {
         for (int x = 0; x < w; ++x) {
             size_t i = size_t(y) * w + x;
             float sx = x + fx[i], sy = y + fy[i];
-            float cx = std::clamp(sx, 0.f, float(w - 1)), cy = std::clamp(sy, 0.f, float(h - 1));
+            float cx = clamp_pos(sx, 0.f, float(w - 1)), cy = clamp_pos(sy, 0.f, float(h - 1));
             float x0f = std::floor(cx), y0f = std::floor(cy);
             float wx[4], wy[4];
             cubic_weights(cx - x0f, wx);
@@ -400,7 +404,9 @@ Bands band_edges(const Img& luma) {
     size_t n = luma.plane(), step = std::max<size_t>(1, n / 200000);
     std::vector<float> s;
     s.reserve(n / step + 1);
-    for (size_t i = 0; i < n; i += step) s.push_back(luma.ch(0)[i]);
+    for (size_t i = 0; i < n; i += step)
+        if (std::isfinite(luma.ch(0)[i])) s.push_back(luma.ch(0)[i]);  // NaN would break the sort
+    if (s.empty()) s.push_back(0.f);
     std::sort(s.begin(), s.end());
     Bands b;
     for (int k = 0; k <= 2 * BANDS; ++k) {
@@ -461,9 +467,11 @@ std::vector<float> profile_from_samples(const float* vals, int C, const Samples&
             int band = job / C, k = job % C;
             const size_t b0 = smp.start[band], b1 = smp.start[band + 1];
             if (b1 - b0 < 64) continue;
-            sel.resize(b1 - b0);
+            sel.clear();
             const float* v = vals + size_t(k) * N;
-            for (size_t j = b0; j < b1; ++j) sel[j - b0] = stat == MAD ? std::fabs(v[j]) : v[j];
+            for (size_t j = b0; j < b1; ++j)
+                if (std::isfinite(v[j])) sel.push_back(stat == MAD ? std::fabs(v[j]) : v[j]);  // NaN breaks sorts
+            if (sel.size() < 64) continue;
             float r;
             if (stat == LOW) {
                 std::sort(sel.begin(), sel.end());
@@ -594,6 +602,8 @@ FlowLuma flow_setup(const Img& luma) {
     std::vector<float> s;
     for (int y = 0; y < luma.h; y += 4)
         for (int x = 0; x < luma.w; x += 4) s.push_back(luma.ch(0)[size_t(y) * luma.w + x]);
+    s.erase(std::remove_if(s.begin(), s.end(), [](float v) { return !std::isfinite(v); }), s.end());
+    if (s.empty()) s.push_back(0.f);
     size_t step = std::max<size_t>(1, s.size() / 500000);
     std::vector<float> t;
     for (size_t i = 0; i < s.size(); i += step) t.push_back(s[i]);
@@ -1008,15 +1018,19 @@ static void unclip_blacks(Img& v, const Img& sigma, float strength) {
     par_rows(v.h, [&](int y) {
         for (int k = 0; k < 3; ++k)
             for (size_t i = size_t(y) * v.w, e = i + v.w; i < e; ++i) {
-                float s = std::max(sigma.ch(k)[i], 1e-6f), val = v.ch(k)[i], m = val;
+                // no solution for values <= 0 (Newton runs off): below UNCLIP_FLOOR * s a value is lowered as
+                // much as one at that floor
+                float s = std::max(sigma.ch(k)[i], 1e-6f), val = v.ch(k)[i];
+                const float u = std::max(val, UNCLIP_FLOOR * s);
+                float m = u;
                 for (int it = 0; it < 8; ++it) {
                     float z = m / s;
                     float Phi = 0.5f * (1 + std::erf(z / 1.41421356f));
                     float phi = std::exp(-0.5f * z * z) * inv_sqrt2pi;
-                    float f = m * Phi + s * phi - val;
+                    float f = m * Phi + s * phi - u;
                     m -= f / std::max(Phi, 1e-3f);
                 }
-                m = std::min(m, val);
+                m = std::min(m, u) - (u - val);
                 v.ch(k)[i] = val + (m - val) * strength;
             }
     });
@@ -1081,6 +1095,11 @@ template <> inline float to_float(uint8_t v) { return v / 255.f; }
 template <> inline float to_float(uint16_t v) { return v / 65535.f; }
 template <> inline float to_float(float v) { return v; }
 
+// NaN / Inf in a plate (CG renders, broken pixels) would spread through the averaging and the filters to
+// the whole frame: they come in as 0, so they only touch their neighbourhood (the pixel itself keeps its
+// value: the plugin mixes the result over the plate). Finite values are untouched.
+inline float finite_or(float v) { return std::isfinite(v) ? v : 0.f; }
+
 inline float half_bits_to_float(uint16_t h) {
     const uint32_t sign = uint32_t(h & 0x8000) << 16, exp = (h >> 10) & 0x1f, man = h & 0x3ff;
     uint32_t bits;
@@ -1125,8 +1144,8 @@ Img to_img(const HostImage& im) {
     switch (im.depth) {
         case Depth::U8: unpack_rows<uint8_t>(im, out, [](uint8_t v) { return to_float(v); }); break;
         case Depth::U16: unpack_rows<uint16_t>(im, out, [](uint16_t v) { return to_float(v); }); break;
-        case Depth::Half: unpack_rows<uint16_t>(im, out, [](uint16_t v) { return half_bits_to_float(v); }); break;
-        case Depth::Float: unpack_rows<float>(im, out, [](float v) { return v; }); break;
+        case Depth::Half: unpack_rows<uint16_t>(im, out, [](uint16_t v) { return finite_or(half_bits_to_float(v)); }); break;
+        case Depth::Float: unpack_rows<float>(im, out, [](float v) { return finite_or(v); }); break;
     }
     return out;
 }

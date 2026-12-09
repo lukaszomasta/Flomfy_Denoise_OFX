@@ -417,14 +417,16 @@ __global__ void k_unclip(float* v, const float* sigma, int w, int h, float stren
     XY;
     for (int k = 0; k < 3; ++k) {
         size_t o = i + size_t(k) * w * h;
-        float s = fmaxf(sigma[o], 1e-6f), val = v[o], m = val;
+        float s = fmaxf(sigma[o], 1e-6f), val = v[o];
+        const float u = fmaxf(val, UNCLIP_FLOOR * s);  // see unclip_blacks (fd_core.cpp)
+        float m = u;
         for (int it = 0; it < 8; ++it) {
             float z = m / s;
             float Phi = 0.5f * (1 + erff(z / 1.41421356f));
             float phi = expf(-0.5f * z * z) * 0.3989422804f;
-            m -= (m * Phi + s * phi - val) / fmaxf(Phi, 1e-3f);
+            m -= (m * Phi + s * phi - u) / fmaxf(Phi, 1e-3f);
         }
-        m = fminf(m, val);
+        m = fminf(m, u) - (u - val);
         v[o] = val + (m - val) * strength;
     }
 }
@@ -629,6 +631,7 @@ __global__ void k_unpack(const unsigned char* raw, size_t pitch, int depth, int 
             case 2: v = __half2float(__ushort_as_half(reinterpret_cast<const unsigned short*>(row)[e])); break;
             default: v = reinterpret_cast<const float*>(row)[e];
         }
+        if (!isfinite(v)) v = 0.f;  // as finite_or (fd_core.cpp)
         out[k * pl + i] = v;
     }
 }

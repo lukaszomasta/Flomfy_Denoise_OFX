@@ -15,6 +15,9 @@ same pixels (checked in Nuke 17 against the test driver: identical; against the 
 - `sharpen` / `sharpen size` sharpen brightness where detail stands well above the noise left (flat areas
   and leftover grain are not sharpened); `halo` limits bright / dark rims (0: none).
 - `shadow lift` lowers shadows lifted by noise clipped at black. `output` noise shows what is removed.
+  Values at or below 0 (ACES / log plates) are lowered no more than one just above 0.
+- NaN / infinite pixels in the plate are read as 0, so they only touch their neighbourhood; the pixel itself
+  comes out as it went in.
 - Float, half (Flame), 16-bit and 8-bit; RGB or RGBA (alpha passes through).
 - Mask input (general context: Nuke, Flame) with `invert mask`; `mix`.
 - `keep frames on GPU`: the frames stay on the GPU between renders, so a sequence render uploads one new

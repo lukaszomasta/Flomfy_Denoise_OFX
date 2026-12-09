@@ -26,6 +26,7 @@ constexpr float CUBIC_A = -0.75f;     // frames are moved onto the reference wit
 constexpr float AGREE_FLOOR = 0.5f;
 constexpr float COH_LO = 0.3f, COH_HI = 0.7f;
 constexpr float SHARPEN_SNR = 4.f;
+constexpr float UNCLIP_FLOOR = 0.002f;  // shadow lift: values below this many sigma are lowered as one there
 
 inline float sharpen_weight(float size, int level) {
     const float centre = std::log2(std::max(size, 0.5f));

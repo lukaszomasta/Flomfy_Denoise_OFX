@@ -99,10 +99,10 @@ float read_px(const void* row, int i, OFX::BitDepthEnum d) {
 void write_px(void* row, int i, OFX::BitDepthEnum d, float v) {
     switch (d) {
         case OFX::eBitDepthUByte:
-            static_cast<unsigned char*>(row)[i] = (unsigned char)std::lround(std::clamp(v, 0.f, 1.f) * 255.f);
+            static_cast<unsigned char*>(row)[i] = (unsigned char)std::lround(std::fmin(std::fmax(v, 0.f), 1.f) * 255.f);
             break;
         case OFX::eBitDepthUShort:
-            static_cast<unsigned short*>(row)[i] = (unsigned short)std::lround(std::clamp(v, 0.f, 1.f) * 65535.f);
+            static_cast<unsigned short*>(row)[i] = (unsigned short)std::lround(std::fmin(std::fmax(v, 0.f), 1.f) * 65535.f);
             break;
         case OFX::eBitDepthHalf: static_cast<uint16_t*>(row)[i] = float_to_half(v); break;
         default: static_cast<float*>(row)[i] = v;
@@ -223,6 +223,8 @@ void FlomfyDenoise::render(const OFX::RenderArguments& args) {
     if (!dst || !src) OFX::throwSuiteStatusException(kOfxStatFailed);
     if (src->getPixelDepth() != dst->getPixelDepth() || src->getPixelComponents() != dst->getPixelComponents())
         OFX::throwSuiteStatusException(kOfxStatErrImageFormat);
+    const int src_nc = components(src->getPixelComponents());
+    if (src_nc != 3 && src_nc != 4) OFX::throwSuiteStatusException(kOfxStatErrImageFormat);  // RGB / RGBA only
 
     fd::Params P;
     P.amount = float(amount_->getValueAtTime(t));
@@ -284,6 +286,7 @@ void FlomfyDenoise::render(const OFX::RenderArguments& args) {
     std::unique_ptr<OFX::Image> mask;
     if (mask_ && mask_->isConnected()) mask.reset(mask_->fetchImage(t));
     const int mask_nc = mask ? components(mask->getPixelComponents()) : 0;
+    if (mask_nc == 0) mask.reset();  // a layout we don't read: as if not connected
 
     // write the render window
     const OfxRectI win = args.renderWindow;
