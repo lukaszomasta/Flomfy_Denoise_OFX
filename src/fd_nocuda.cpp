@@ -6,8 +6,10 @@ bool cuda_available(std::string* err) {
     if (err) *err = "built without CUDA";
     return false;
 }
-bool denoise_cuda(const Img&, const std::vector<Neighbour>&, const Params&, const std::function<bool()>&, Img&,
-                  std::string* err) {
+class FrameCache {};
+std::shared_ptr<FrameCache> make_frame_cache() { return std::make_shared<FrameCache>(); }
+bool denoise_cuda(const HostImage&, const std::vector<Frame>&, const Params&, const std::function<bool()>&, Img&,
+                  std::string* err, FrameCache*) {
     return cuda_available(err);
 }
 }  // namespace fd

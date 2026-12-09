@@ -17,9 +17,15 @@ same pixels (checked in Nuke 17 against the test driver: identical; against the 
 - `shadow lift` lowers shadows lifted by noise clipped at black. `output` noise shows what is removed.
 - Float, half (Flame), 16-bit and 8-bit; RGB or RGBA (alpha passes through).
 - Mask input (general context: Nuke, Flame) with `invert mask`; `mix`.
+- `keep frames on GPU`: the frames stay on the GPU between renders, so a sequence render uploads one new
+  frame per frame instead of 2 x frames + 1. Each frame is still read from the input and hashed, and only
+  a frame whose pixels match a kept one is reused, so an upstream change is never missed. Costs GPU memory
+  (2 x frames + 1 frames of RGB: ~1.2 GB at 4K float, frames 7); if the GPU runs short the kept frames are
+  dropped and the render runs again without them. Off by default.
 
 Frames are only requested inside the source clip's range (hosts that hold the first / last frame would
-otherwise hand over copies, which look noise-free).
+otherwise hand over copies, which look noise-free), as long as the frame being rendered is inside it: JOS
+reports the project's range, which a plate need not share.
 
 ## Build (Linux)
 
@@ -44,13 +50,26 @@ from `build/`; `dist/FlomfyDenoise.ofx.bundle/BUILT_FROM` names the commit it wa
 Copy `FlomfyDenoise.ofx.bundle` to `/usr/OFX/Plugins` (all hosts), or add its folder to `OFX_PLUGIN_PATH`.
 In Nuke it is `OFXcom.flomfy.FlomfyDenoise_v1`, in the Flomfy menu group.
 
-## Speed (RTX 4060, 3840 x 1816, frames 7)
+## Speed (RTX 4060, 3840 x 1816, frames 7, detail 1, sharpen 0.5)
 
-GPU about 1 s a frame (Nuke: 1.5 s including EXR read / write), CPU about 6 s.
+Nuke 17, half-float EXR plate, a frame after the first: 0.92 s, 0.82 s with `keep frames on GPU`
+(the version before took 1.7 s). CPU about 6 s.
+
+The host's images go to the GPU as they are (8-bit, 16-bit, half or float, RGB; alpha left out) through
+pinned memory, and are converted there; the noise statistics download only the ~400k pixels they sample.
+
+`FLOMFY_DENOISE_TIMING=1` prints each render's time per stage to stderr (any other value: a file the lines
+are appended to, for hosts that hide stderr), e.g.
+
+    [FlomfyDenoise] frame 114 total 0.905 s | fetch 0.230 wait 0.016 hash 0.032 upload 0.023 stats 0.086
+    flow 0.322 temporal 0.043 spatial 0.130 download 0.014 free 0.000 write 0.009 | cache 14 hits 1 uploads | gpu
+
+fetch is the host handing over the frames; the GPU is waited for at each stage while timing, so the total is
+a little above an untimed render.
 
 ## Test driver
 
-    build/fd_cli in.raw out.raw <ref> <frames> <amount> <chroma> <tolerance> <shadow_lift>
+    build/fd_cli in.raw out.raw <ref> <frames> <amount> <chroma> <tolerance> <shadow_lift> [threads [detail sharpen size halo]]
 
-(in.raw: int32 n, h, w, then n*h*w*3 float32 frames). See tools/parity.py (run from a scratch folder holding clip.raw) for the comparison with the
+(in.raw: int32 n, h, w, then n*h*w*3 float32 frames; `FD_CLI_REPEAT=n` denoises n times in one process). See tools/parity.py (run from a scratch folder holding clip.raw) for the comparison with the
 Python node.

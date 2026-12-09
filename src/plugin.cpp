@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "fd_core.h"
+#include "fd_timing.h"
 #include "ofxsImageEffect.h"
 #include "ofxsMultiThread.h"
 
@@ -28,6 +29,7 @@ const char* kSharpenSize = "sharpenSize";
 const char* kHalo = "halo";
 const char* kInvertMask = "invertMask";
 const char* kMix = "mix";
+const char* kKeepFrames = "keepFrames";
 const char* kMaskClip = "Mask";
 
 // ---- pixels in and out (float, half, 16-bit and 8-bit; RGB or RGBA)
@@ -107,29 +109,23 @@ void write_px(void* row, int i, OFX::BitDepthEnum d, float v) {
     }
 }
 
-// RGB planes of `img` over `rect` (pixels outside the image repeat its edge). Row 0 is the top row, as in
-// ComfyUI, so the noise statistics sample the same pixels and both give the same result.
-fd::Img to_planes(const OFX::Image& img, const OfxRectI& rect) {
-    const int w = rect.x2 - rect.x1, h = rect.y2 - rect.y1;
-    const int nc = components(img.getPixelComponents());
-    const OFX::BitDepthEnum depth = img.getPixelDepth();
+// The host's image as the core reads it (no copy): OpenFX rows go up the picture, from the bottom row.
+fd::HostImage host_image(const OFX::Image& img) {
+    fd::HostImage h;
     const OfxRectI b = img.getBounds();
-    fd::Img out(w, h, 3);
-    for (int y = 0; y < h; ++y) {
-        int sy = std::clamp(rect.y2 - 1 - y, b.y1, b.y2 - 1);
-        for (int x = 0; x < w; ++x) {
-            int sx = std::clamp(rect.x1 + x, b.x1, b.x2 - 1);
-            const void* p = img.getPixelAddress(sx, sy);
-            size_t i = size_t(y) * w + x;
-            if (nc >= 3) {
-                for (int k = 0; k < 3; ++k) out.ch(k)[i] = read_px(p, k, depth);
-            } else {
-                float v = read_px(p, 0, depth);
-                for (int k = 0; k < 3; ++k) out.ch(k)[i] = v;
-            }
-        }
+    h.data = img.getPixelData();
+    h.row_bytes = long(img.getRowBytes());
+    h.w = b.x2 - b.x1;
+    h.h = b.y2 - b.y1;
+    h.nc = components(img.getPixelComponents());
+    switch (img.getPixelDepth()) {
+        case OFX::eBitDepthUByte: h.depth = fd::Depth::U8; break;
+        case OFX::eBitDepthUShort: h.depth = fd::Depth::U16; break;
+        case OFX::eBitDepthHalf: h.depth = fd::Depth::Half; break;
+        default: h.depth = fd::Depth::Float;
     }
-    return out;
+    h.bottom_up = true;
+    return h;
 }
 
 }  // namespace
@@ -152,6 +148,7 @@ public:
         halo_ = fetchDoubleParam(kHalo);
         invert_ = mask_ ? fetchBooleanParam(kInvertMask) : nullptr;
         mix_ = fetchDoubleParam(kMix);
+        keep_ = fetchBooleanParam(kKeepFrames);
     }
 
     void render(const OFX::RenderArguments& args) override;
@@ -160,16 +157,21 @@ public:
     void getFramesNeeded(const OFX::FramesNeededArguments& args, OFX::FramesNeededSetter& frames) override;
 
 private:
-    // neighbour offsets fetched at time t: +-max(frames, 1), inside the source clip's frame range
+    // neighbour offsets fetched at time t: +-max(frames, 1), inside the source clip's frame range.
+    // The range is only trusted when t lies in it: some hosts (JOS) report the project's range, and a
+    // frame outside it would get no window at all, not even itself. Frames the host can't give are
+    // skipped in render.
     void neighbour_range(double t, int& lo, int& hi) {
         int reach = std::max(1, frames_->getValueAtTime(t));
         OfxRangeD r = src_->getFrameRange();
         lo = -reach;
         hi = reach;
-        if (r.max >= r.min) {
+        if (r.max >= r.min && t >= r.min - 1e-6 && t <= r.max + 1e-6) {
             lo = std::max(lo, int(std::ceil(r.min - t - 1e-6)));
             hi = std::min(hi, int(std::floor(r.max - t + 1e-6)));
         }
+        lo = std::min(lo, 0);
+        hi = std::max(hi, 0);
     }
 
     OFX::Clip *dst_, *src_, *mask_;
@@ -177,6 +179,8 @@ private:
     OFX::DoubleParam *amount_, *chroma_, *tolerance_, *shadow_, *mix_, *detail_, *sharpen_, *size_, *halo_;
     OFX::IntParam* frames_;
     OFX::BooleanParam* invert_;
+    OFX::BooleanParam* keep_;
+    std::shared_ptr<fd::FrameCache> cache_;  // frames kept on the GPU between this instance's renders
 };
 
 bool FlomfyDenoise::isIdentity(const OFX::IsIdentityArguments& args, OFX::Clip*& clip, double& time) {
@@ -212,6 +216,8 @@ void FlomfyDenoise::getFramesNeeded(const OFX::FramesNeededArguments& args, OFX:
 
 void FlomfyDenoise::render(const OFX::RenderArguments& args) {
     const double t = args.time;
+    std::unique_ptr<fd::timing::Timing> timing;
+    if (fd::timing::target()) timing.reset(new fd::timing::Timing("frame " + std::to_string(int(std::lround(t)))));
     std::unique_ptr<OFX::Image> dst(dst_->fetchImage(t));
     std::unique_ptr<OFX::Image> src(src_->fetchImage(t));
     if (!dst || !src) OFX::throwSuiteStatusException(kOfxStatFailed);
@@ -234,32 +240,46 @@ void FlomfyDenoise::render(const OFX::RenderArguments& args) {
     output_->getValueAtTime(t, out_mode);
 
     const OfxRectI bounds = src->getBounds();
-    fd::Img ref = to_planes(*src, bounds);
+    fd::timing::mark("fetch");
 
-    // neighbours: fetched one by one, kept as planes (the host's images are released at once)
+    // neighbours: the host's images are held until the denoise is done (the core reads them in place)
     int lo, hi;
     neighbour_range(t, lo, hi);
-    std::vector<fd::Img> planes;
-    std::vector<int> offsets;
-    planes.reserve(hi - lo + 1);
+    std::vector<std::unique_ptr<OFX::Image>> held;
+    std::vector<fd::Frame> nb;
     for (int d = lo; d <= hi; ++d) {
         if (d == 0) continue;
-        if (abort()) return;
+        if (abort()) {
+            if (timing) timing->cancel();
+            return;
+        }
         std::unique_ptr<OFX::Image> img(src_->fetchImage(t + d));
+        fd::timing::mark("fetch");
         if (!img) continue;
         const OfxRectI b = img->getBounds();
         if (b.x1 != bounds.x1 || b.x2 != bounds.x2 || b.y1 != bounds.y1 || b.y2 != bounds.y2) continue;
         if (img->getPixelDepth() != src->getPixelDepth() || img->getPixelComponents() != src->getPixelComponents())
             continue;
-        planes.push_back(to_planes(*img, bounds));
-        offsets.push_back(d);
+        nb.push_back({d, host_image(*img)});
+        held.push_back(std::move(img));
     }
-    std::vector<fd::Neighbour> nb;
-    for (size_t i = 0; i < planes.size(); ++i) nb.push_back({offsets[i], &planes[i]});
 
-    fd::Img clean = fd::denoise(ref, nb, P, [this] { return abort(); });
-    if (abort()) return;
-    planes.clear();
+    if (keep_->getValue()) {
+        if (!cache_) cache_ = fd::make_frame_cache();
+    } else {
+        cache_.reset();  // the GPU memory goes back at once
+    }
+    fd::Img clean = fd::denoise(host_image(*src), nb, P, [this] { return abort(); }, cache_.get());
+    if (abort() || clean.v.empty()) {
+        if (timing) timing->cancel();
+        return;
+    }
+    held.clear();
+    if (timing) {
+        timing->note(std::to_string(bounds.x2 - bounds.x1) + "x" + std::to_string(bounds.y2 - bounds.y1) +
+                     " frames " + std::to_string(P.frames) + " got " + std::to_string(nb.size()) + " neighbours");
+        timing->mark("free");
+    }
 
     std::unique_ptr<OFX::Image> mask;
     if (mask_ && mask_->isConnected()) mask.reset(mask_->fetchImage(t));
@@ -270,28 +290,31 @@ void FlomfyDenoise::render(const OFX::RenderArguments& args) {
     const int nc = components(dst->getPixelComponents());
     const OFX::BitDepthEnum depth = dst->getPixelDepth();
     const int w = bounds.x2 - bounds.x1;
-    for (int y = win.y1; y < win.y2; ++y) {
-        if (y < bounds.y1 || y >= bounds.y2) continue;
-        for (int x = win.x1; x < win.x2; ++x) {
-            if (x < bounds.x1 || x >= bounds.x2) continue;
-            void* dp = dst->getPixelAddress(x, y);
-            const void* sp = src->getPixelAddress(x, y);
-            if (!dp || !sp) continue;
-            size_t i = size_t(bounds.y2 - 1 - y) * w + (x - bounds.x1);
-            float m = mix;
-            if (mask) {
-                const void* mp = mask->getPixelAddress(x, y);
-                float mv = mp ? read_px(mp, mask_nc - 1, mask->getPixelDepth()) : 0.f;
-                m *= invert ? 1.f - mv : mv;
+    const int y0 = std::max(win.y1, bounds.y1), y1 = std::min(win.y2, bounds.y2);
+    fd::parallel_rows(std::max(0, y1 - y0), [&](int rb, int re) {
+        for (int y = y0 + rb; y < y0 + re; ++y) {
+            for (int x = win.x1; x < win.x2; ++x) {
+                if (x < bounds.x1 || x >= bounds.x2) continue;
+                void* dp = dst->getPixelAddress(x, y);
+                const void* sp = src->getPixelAddress(x, y);
+                if (!dp || !sp) continue;
+                size_t i = size_t(bounds.y2 - 1 - y) * w + (x - bounds.x1);
+                float m = mix;
+                if (mask) {
+                    const void* mp = mask->getPixelAddress(x, y);
+                    float mv = mp ? read_px(mp, mask_nc - 1, mask->getPixelDepth()) : 0.f;
+                    m *= invert ? 1.f - mv : mv;
+                }
+                for (int k = 0; k < std::min(nc, 3); ++k) {
+                    float s = read_px(sp, k, depth);
+                    float r = s + (clean.ch(k)[i] - s) * m;
+                    write_px(dp, k, depth, out_mode == 1 ? s - r : r);
+                }
+                if (nc == 4) write_px(dp, 3, depth, read_px(sp, 3, depth));
             }
-            for (int k = 0; k < std::min(nc, 3); ++k) {
-                float s = read_px(sp, k, depth);
-                float r = s + (clean.ch(k)[i] - s) * m;
-                write_px(dp, k, depth, out_mode == 1 ? s - r : r);
-            }
-            if (nc == 4) write_px(dp, 3, depth, read_px(sp, 3, depth));
         }
-    }
+    });
+    fd::timing::mark("write");
 }
 
 mDeclarePluginFactory(FlomfyDenoiseFactory, {}, {});
@@ -377,6 +400,17 @@ void FlomfyDenoiseFactory::describeInContext(OFX::ImageEffectDescriptor& desc, O
     frames->setDisplayRange(0, 15);
     frames->setAnimates(false);
     page->addChild(*frames);
+
+    OFX::BooleanParamDescriptor* keep = desc.defineBooleanParam(kKeepFrames);
+    keep->setLabels("keep frames on GPU", "keep frames on GPU", "keep frames on GPU");
+    keep->setHint("Faster renders of a sequence: the frames stay on the GPU between frames, so each new frame "
+                  "uploads only the one frame it adds. Every frame is still read from the input and checked "
+                  "(a hash of its pixels), so a change upstream is never missed. Uses GPU memory: about "
+                  "2 x frames + 1 frames of the plate (some 1.2 GB at 4K and frames 7).");
+    keep->setDefault(false);
+    keep->setAnimates(false);
+    keep->setEvaluateOnChange(false);
+    page->addChild(*keep);
 
     dbl(kTolerance, "motion tolerance",
         "How readily a neighbouring frame's pixel is taken as the same picture. Lower: less ghosting where things "

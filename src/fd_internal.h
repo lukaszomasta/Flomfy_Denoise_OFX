@@ -46,18 +46,34 @@ std::vector<float> band_profile(const Img& values, const Img& luma, const Bands&
                                 const std::vector<uint8_t>* valid = nullptr);
 std::vector<float> gauss(float sigma);
 
+// A neighbouring frame for the CPU path: its offset and its RGB planes.
+struct Neighbour {
+    int offset;
+    const Img* rgb;
+};
+
+// The noise statistics look at up to ~400k pixels in each brightness band: which ones (pixel indices,
+// band by band; `valid` leaves some out). The GPU path gathers the values there and downloads only those.
+struct Samples {
+    std::vector<uint32_t> index;      // band 0's pixels, then band 1's ...
+    size_t start[BANDS + 1] = {};      // band b: index[start[b] .. start[b + 1])
+};
+Samples band_samples(const Img& luma, const Bands& b, const std::vector<uint8_t>* valid = nullptr);
+// `stat` per band and channel from values gathered at the samples: channel k's at vals[k * index.size()].
+std::vector<float> profile_from_samples(const float* vals, int C, const Samples& s, Stat stat);
+
 struct FlowLuma {
     float lo, hi;
     int scale;
 };
-FlowLuma flow_setup(const Img& ref);
+FlowLuma flow_setup(const Img& luma);  // luma: the reference's channel mean
 
 Img denoise_cpu(const Img& ref, const std::vector<Neighbour>& nb, const Params& p,
                 const std::function<bool()>& cancelled);
 
 // CUDA path (fd_cuda.cu). False when there is no usable GPU (err says why); then the CPU path runs.
 bool cuda_available(std::string* err);
-bool denoise_cuda(const Img& ref, const std::vector<Neighbour>& nb, const Params& p,
-                  const std::function<bool()>& cancelled, Img& out, std::string* err);
+bool denoise_cuda(const HostImage& ref, const std::vector<Frame>& nb, const Params& p,
+                  const std::function<bool()>& cancelled, Img& out, std::string* err, FrameCache* cache);
 
 }  // namespace fd

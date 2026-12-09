@@ -1,9 +1,11 @@
 // Flomfy Denoise core. See fd_core.h. Mirrors denoise.py function by function (same names where possible).
 #include "fd_core.h"
 #include "fd_internal.h"
+#include "fd_timing.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <cmath>
 #include <condition_variable>
 #include <limits>
@@ -423,33 +425,45 @@ static inline int bucket(const Bands& b, float x) {  // torch.bucketize(x, inner
     return i;
 }
 
-// Per band and channel: `stat` of values over the pixels where valid (optional). (BANDS x C), row-major.
-std::vector<float> band_profile(const Img& values, const Img& luma, const Bands& b, Stat stat,
-                                const std::vector<uint8_t>* valid) {
-    const size_t n = values.plane();
-    std::vector<size_t> keep;
-    keep.reserve(n);
-    for (size_t i = 0; i < n; ++i)
-        if (!valid || (*valid)[i]) keep.push_back(i);
-    size_t step = std::max<size_t>(1, keep.size() / 400000);
-    std::vector<std::vector<size_t>> members(BANDS);
-    for (size_t j = 0; j < keep.size(); j += step) {
-        size_t i = keep[j];
-        members[bucket(b, luma.ch(0)[i])].push_back(i);
+// The pixels each band's statistics look at: every pixel where valid (optional), stepped down to ~400k.
+Samples band_samples(const Img& luma, const Bands& b, const std::vector<uint8_t>* valid) {
+    const size_t n = luma.plane();
+    size_t kept = n;
+    if (valid) {
+        kept = 0;
+        for (size_t i = 0; i < n; ++i) kept += (*valid)[i] != 0;
     }
-    const int C = values.c;
+    const size_t step = std::max<size_t>(1, kept / 400000);
+    std::vector<std::vector<uint32_t>> members(BANDS);
+    // the j-th kept pixel is taken when j % step == 0 (as band_profile always did)
+    size_t j = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (valid && !(*valid)[i]) continue;
+        if (j++ % step) continue;
+        members[bucket(b, luma.ch(0)[i])].push_back(uint32_t(i));
+    }
+    Samples s;
+    for (int band = 0; band < BANDS; ++band) {
+        s.start[band] = s.index.size();
+        s.index.insert(s.index.end(), members[band].begin(), members[band].end());
+    }
+    s.start[BANDS] = s.index.size();
+    return s;
+}
+
+// Per band and channel: `stat` of the values gathered at the samples. (BANDS x C), row-major.
+std::vector<float> profile_from_samples(const float* vals, int C, const Samples& smp, Stat stat) {
+    const size_t N = smp.index.size();
     std::vector<float> out(size_t(BANDS) * C, std::numeric_limits<float>::quiet_NaN());
     pool().run(BANDS * C, [&](int bb, int ee) {
         std::vector<float> sel;
         for (int job = bb; job < ee; ++job) {
             int band = job / C, k = job % C;
-            const auto& m = members[band];
-            if (m.size() < 64) continue;
-            sel.resize(m.size());
-            for (size_t j = 0; j < m.size(); ++j) {
-                float v = values.ch(k)[m[j]];
-                sel[j] = stat == MAD ? std::fabs(v) : v;
-            }
+            const size_t b0 = smp.start[band], b1 = smp.start[band + 1];
+            if (b1 - b0 < 64) continue;
+            sel.resize(b1 - b0);
+            const float* v = vals + size_t(k) * N;
+            for (size_t j = b0; j < b1; ++j) sel[j - b0] = stat == MAD ? std::fabs(v[j]) : v[j];
             float r;
             if (stat == LOW) {
                 std::sort(sel.begin(), sel.end());
@@ -475,6 +489,17 @@ std::vector<float> band_profile(const Img& values, const Img& luma, const Bands&
         for (int k = 0; k < C; ++k) out[size_t(band) * C + k] = out[size_t(best) * C + k];
     }
     return out;
+}
+
+// Per band and channel: `stat` of values over the pixels where valid (optional). (BANDS x C), row-major.
+std::vector<float> band_profile(const Img& values, const Img& luma, const Bands& b, Stat stat,
+                                const std::vector<uint8_t>* valid) {
+    const Samples smp = band_samples(luma, b, valid);
+    const size_t N = smp.index.size();
+    std::vector<float> vals(N * values.c);
+    for (int k = 0; k < values.c; ++k)
+        for (size_t j = 0; j < N; ++j) vals[k * N + j] = values.ch(k)[smp.index[j]];
+    return profile_from_samples(vals.data(), values.c, smp, stat);
 }
 
 // Interpolate a (BANDS x C) profile at every pixel's brightness.
@@ -561,17 +586,14 @@ static Img lk_flow(const Img& a, const Img& b) {
 
 // Brightness for the flow (see _Flow.luma): the reference's 0.1..99.9 % range to 0..1, ^(1/2.2),
 // reduced by `scale`.
-FlowLuma flow_setup(const Img& ref) {
+FlowLuma flow_setup(const Img& luma) {
     FlowLuma f;
     f.scale = 1;
-    while (std::max(ref.w, ref.h) / f.scale > FLOW_MAX_SIDE) f.scale *= 2;
+    while (std::max(luma.w, luma.h) / f.scale > FLOW_MAX_SIDE) f.scale *= 2;
     // frames[i, ::4, ::4].mean(-1).flatten()[::step]
     std::vector<float> s;
-    for (int y = 0; y < ref.h; y += 4)
-        for (int x = 0; x < ref.w; x += 4) {
-            size_t i = size_t(y) * ref.w + x;
-            s.push_back((ref.ch(0)[i] + ref.ch(1)[i] + ref.ch(2)[i]) / 3.f);
-        }
+    for (int y = 0; y < luma.h; y += 4)
+        for (int x = 0; x < luma.w; x += 4) s.push_back(luma.ch(0)[size_t(y) * luma.w + x]);
     size_t step = std::max<size_t>(1, s.size() / 500000);
     std::vector<float> t;
     for (size_t i = 0; i < s.size(); i += step) t.push_back(s[i]);
@@ -625,7 +647,7 @@ static Temporal temporal(const Img& ref, const std::vector<Neighbour>& nb_in, in
     }
     Img luma = mean_channels(ref);
     Bands bands = band_edges(luma);
-    FlowLuma fs = flow_setup(ref);
+    FlowLuma fs = flow_setup(luma);
     Img lref = flow_luma(ref, fs);
     struct W { int off; Img wj, inside, d2; };
     std::vector<W> warped;
@@ -1006,6 +1028,7 @@ Img denoise_cpu(const Img& ref, const std::vector<Neighbour>& neighbours, const 
                 const std::function<bool()>& cancelled) {
     const int n_side = std::max(0, p.frames);
     Temporal T = temporal(ref, neighbours, n_side, p.motion_tolerance, cancelled);
+    timing::mark("temporal");
     if (cancelled && cancelled()) return ref;
     Img luma = mean_channels(ref);
     bool use_noise = T.has_noise;
@@ -1045,19 +1068,124 @@ Img denoise_cpu(const Img& ref, const std::vector<Neighbour>& neighbours, const 
         }
         unclip_blacks(clean, sigma, p.shadow_lift);
     }
+    timing::mark("spatial");
     return clean;
 }
 
+void parallel_rows(int rows, const std::function<void(int, int)>& f) { pool().run(rows, f); }
+
+namespace {
+template <class T>
+inline float to_float(T v);
+template <> inline float to_float(uint8_t v) { return v / 255.f; }
+template <> inline float to_float(uint16_t v) { return v / 65535.f; }
+template <> inline float to_float(float v) { return v; }
+
+inline float half_bits_to_float(uint16_t h) {
+    const uint32_t sign = uint32_t(h & 0x8000) << 16, exp = (h >> 10) & 0x1f, man = h & 0x3ff;
+    uint32_t bits;
+    if (exp == 0) {
+        if (man == 0) {
+            bits = sign;
+        } else {  // subnormal: normalise
+            int e = -1;
+            uint32_t m = man;
+            do { m <<= 1; ++e; } while (!(m & 0x400));
+            bits = sign | uint32_t(127 - 15 - e) << 23 | (m & 0x3ff) << 13;
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | man << 13;
+    } else {
+        bits = sign | (exp + 127 - 15) << 23 | man << 13;
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+template <class T, class Cv>
+void unpack_rows(const HostImage& im, Img& out, Cv cv) {
+    const int nc = im.nc;
+    parallel_rows(im.h, [&](int b, int e) {
+        for (int y = b; y < e; ++y) {
+            const T* row = reinterpret_cast<const T*>(im.row(y));
+            const size_t o = size_t(y) * im.w;
+            for (int k = 0; k < 3; ++k) {
+                float* d = out.ch(k) + o;
+                const int ck = nc >= 3 ? k : 0;
+                for (int x = 0; x < im.w; ++x) d[x] = cv(row[size_t(x) * nc + ck]);
+            }
+        }
+    });
+}
+}  // namespace
+
+Img to_img(const HostImage& im) {
+    Img out(im.w, im.h, 3);
+    switch (im.depth) {
+        case Depth::U8: unpack_rows<uint8_t>(im, out, [](uint8_t v) { return to_float(v); }); break;
+        case Depth::U16: unpack_rows<uint16_t>(im, out, [](uint16_t v) { return to_float(v); }); break;
+        case Depth::Half: unpack_rows<uint16_t>(im, out, [](uint16_t v) { return half_bits_to_float(v); }); break;
+        case Depth::Float: unpack_rows<float>(im, out, [](float v) { return v; }); break;
+    }
+    return out;
+}
+
+uint64_t content_hash(const HostImage& im) {
+    // each row hashed on its own (four lanes of 64-bit words), the rows combined by position
+    const size_t rb = size_t(im.w) * im.pixel_bytes();
+    const uint64_t P1 = 0x9E3779B185EBCA87ull, P2 = 0xC2B2AE3D27D4EB4Full;
+    auto mix = [](uint64_t x) {
+        x ^= x >> 33; x *= 0xff51afd7ed558ccdull;
+        x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull;
+        return x ^ (x >> 33);
+    };
+    std::vector<uint64_t> rows(size_t(std::max(im.h, 0)));
+    parallel_rows(im.h, [&](int b, int e) {
+        for (int y = b; y < e; ++y) {
+            const unsigned char* r = im.row(y);
+            uint64_t a[4] = {P1, P2, P1 ^ P2, P1 + P2};
+            size_t i = 0;
+            for (; i + 32 <= rb; i += 32)
+                for (int l = 0; l < 4; ++l) {
+                    uint64_t v;
+                    std::memcpy(&v, r + i + 8 * l, 8);
+                    a[l] = (a[l] ^ v) * P1;
+                    a[l] = (a[l] << 31) | (a[l] >> 33);
+                }
+            uint64_t t = 0;
+            for (; i < rb; ++i) t = (t ^ r[i]) * P2;
+            rows[y] = mix(a[0] ^ mix(a[1] ^ mix(a[2] ^ mix(a[3] ^ t))));
+        }
+    });
+    uint64_t hsh = mix(uint64_t(im.w) * P1 ^ uint64_t(im.h) * P2 ^ uint64_t(im.nc) << 8 ^ uint64_t(im.depth));
+    for (size_t y = 0; y < rows.size(); ++y) hsh += mix(rows[y] ^ (y * P1));
+    return mix(hsh);
+}
+
 // GPU when there is one (FLOMFY_DENOISE_CPU=1 forces the CPU), else the CPU.
-Img denoise(const Img& ref, const std::vector<Neighbour>& neighbours, const Params& p,
-            const std::function<bool()>& cancelled) {
+Img denoise(const HostImage& ref, const std::vector<Frame>& neighbours, const Params& p,
+            const std::function<bool()>& cancelled, FrameCache* cache) {
     const char* force = std::getenv("FLOMFY_DENOISE_CPU");
     if (!(force && *force && *force != '0')) {
         Img out;
         std::string err;
-        if (denoise_cuda(ref, neighbours, p, cancelled, out, &err)) return out;
+        if (denoise_cuda(ref, neighbours, p, cancelled, out, &err, cache)) {
+            timing::note("gpu");
+            return out;
+        }
+        timing::note("cpu (" + err + ")");
+    } else {
+        timing::note("cpu (forced)");
     }
-    return denoise_cpu(ref, neighbours, p, cancelled);
+    Img ref_img = to_img(ref);
+    std::vector<Img> planes;
+    planes.reserve(neighbours.size());
+    for (const auto& n : neighbours) planes.push_back(to_img(n.img));
+    std::vector<Neighbour> nb;
+    for (size_t i = 0; i < neighbours.size(); ++i) nb.push_back({neighbours[i].offset, &planes[i]});
+    timing::mark("convert");
+    return denoise_cpu(ref_img, nb, p, cancelled);
 }
 
 }  // namespace fd

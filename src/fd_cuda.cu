@@ -1,16 +1,19 @@
 // Flomfy Denoise, CUDA path. The same steps as denoise_cpu (fd_core.cpp), kernel for kernel; the noise
 // statistics (medians per brightness band) run on the host from downloaded planes, with the CPU code, so
 // both paths measure alike. Frames are uploaded one at a time: GPU memory stays at a few frames.
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <mutex>
 #include <string>
 
 #include "fd_internal.h"
+#include "fd_timing.h"
 
 namespace fd {
 namespace {
@@ -52,17 +55,42 @@ struct D {
     size_t bytes() const { return plane() * c * sizeof(float); }
 };
 
-D upload(const Img& img) {
-    D d(img.w, img.h, img.c);
-    CK(cudaMemcpyAsync(d.p, img.v.data(), d.bytes(), cudaMemcpyHostToDevice, S));
-    return d;
-}
+// raw device bytes
+struct DB {
+    void* p = nullptr;
+    size_t n = 0;
+    DB() = default;
+    explicit DB(size_t n_) : n(n_) {
+        if (n) CK(cudaMallocAsync(&p, n, S));
+    }
+    DB(const DB&) = delete;
+    DB& operator=(const DB&) = delete;
+    DB(DB&& o) noexcept { *this = std::move(o); }
+    DB& operator=(DB&& o) noexcept {
+        if (this != &o) {
+            if (p) cudaFreeAsync(p, S);
+            p = o.p; n = o.n;
+            o.p = nullptr; o.n = 0;
+        }
+        return *this;
+    }
+    ~DB() {
+        if (p) cudaFreeAsync(p, S);
+    }
+};
 
 Img download(const D& d) {
     Img img(d.w, d.h, d.c);
     CK(cudaMemcpyAsync(img.v.data(), d.p, d.bytes(), cudaMemcpyDeviceToHost, S));
     CK(cudaStreamSynchronize(S));
     return img;
+}
+
+// timing (FLOMFY_DENOISE_TIMING): the GPU work queued so far is waited for, then the stage is marked
+void tmark(const char* stage) {
+    if (!timing::active()) return;
+    cudaStreamSynchronize(S);
+    timing::mark(stage);
 }
 
 dim3 grid(int w, int h, int z = 1) { return dim3((w + 31) / 32, (h + 7) / 8, z); }
@@ -584,6 +612,158 @@ D warp_cubic(const D& img, const D& flow, D* inside) {
     return out;
 }
 
+// ------------------------------------------------------------------ frames in, statistics out
+
+// Host picture (rows in memory order, `pitch` apart) to RGB planes, top row first. depth: Depth's order.
+__global__ void k_unpack(const unsigned char* raw, size_t pitch, int depth, int nc, int flip, float* out,
+                         int w, int h) {
+    XY;
+    const unsigned char* row = raw + size_t(flip ? h - 1 - y : y) * pitch;
+    const size_t pl = size_t(w) * h;
+    for (int k = 0; k < 3; ++k) {
+        const size_t e = size_t(x) * nc + (nc >= 3 ? k : 0);
+        float v;
+        switch (depth) {
+            case 0: v = row[e] / 255.f; break;
+            case 1: v = reinterpret_cast<const unsigned short*>(row)[e] / 65535.f; break;
+            case 2: v = __half2float(__ushort_as_half(reinterpret_cast<const unsigned short*>(row)[e])); break;
+            default: v = reinterpret_cast<const float*>(row)[e];
+        }
+        out[k * pl + i] = v;
+    }
+}
+
+// Pinned staging, two buffers: a frame is copied into one while the other one's upload runs.
+struct Stage {
+    unsigned char* host = nullptr;
+    size_t cap = 0;
+    cudaEvent_t ev = nullptr;
+};
+Stage stages[2];
+int stage_next = 0;
+
+// A host picture's bytes on the GPU, rows in memory order (see k_unpack).
+struct RawFrame {
+    DB bytes;
+    size_t pitch = 0;
+    int w = 0, h = 0, nc = 0, depth = 0, flip = 0;
+};
+
+// the first three of nc values of each pixel (RGBA to RGB)
+template <class T>
+void copy_rgb(const unsigned char* src, unsigned char* dst, int w, int nc) {
+    const T* s = reinterpret_cast<const T*>(src);
+    T* d = reinterpret_cast<T*>(dst);
+    for (int x = 0; x < w; ++x) {
+        d[3 * x] = s[size_t(x) * nc];
+        d[3 * x + 1] = s[size_t(x) * nc + 1];
+        d[3 * x + 2] = s[size_t(x) * nc + 2];
+    }
+}
+
+RawFrame upload_raw(const HostImage& im) {
+    RawFrame r;
+    r.w = im.w; r.h = im.h; r.depth = int(im.depth);
+    const int bpc = depth_bytes(im.depth);
+    const int nco = im.nc >= 3 ? 3 : im.nc;  // alpha is not uploaded
+    const size_t src_rb = size_t(im.w) * im.pixel_bytes(), rb = size_t(im.w) * nco * bpc;
+    const size_t step = size_t(std::labs(im.row_bytes));
+    // memory order: stored row 0 first when rows go up in memory
+    const unsigned char* base = im.row_bytes >= 0 ? im.stored_row(0) : im.stored_row(im.h - 1);
+    r.flip = int(im.bottom_up) ^ int(im.row_bytes < 0);
+    r.nc = nco;
+    r.pitch = rb;
+    const size_t total = rb * im.h;
+    Stage& st = stages[stage_next];
+    stage_next ^= 1;
+    if (!st.ev) CK(cudaEventCreateWithFlags(&st.ev, cudaEventDisableTiming));
+    CK(cudaEventSynchronize(st.ev));  // this buffer's previous upload is done
+    if (st.cap < total) {
+        if (st.host) cudaFreeHost(st.host);
+        st.host = nullptr;
+        st.cap = 0;
+        if (cudaHostAlloc(reinterpret_cast<void**>(&st.host), total, cudaHostAllocDefault) == cudaSuccess) {
+            st.cap = total;
+        } else {
+            cudaGetLastError();  // no pinned memory to be had: straight from the caller's rows
+            st.host = nullptr;
+        }
+    }
+    if (st.host) {
+        r.bytes = DB(total);
+        parallel_rows(im.h, [&](int b, int e) {
+            for (int m = b; m < e; ++m) {
+                const unsigned char* src = base + size_t(m) * step;
+                unsigned char* dst = st.host + size_t(m) * rb;
+                if (nco == im.nc) std::memcpy(dst, src, rb);
+                else if (bpc == 1) copy_rgb<uint8_t>(src, dst, im.w, im.nc);
+                else if (bpc == 2) copy_rgb<uint16_t>(src, dst, im.w, im.nc);
+                else copy_rgb<uint32_t>(src, dst, im.w, im.nc);
+            }
+        });
+        CK(cudaMemcpyAsync(r.bytes.p, st.host, total, cudaMemcpyHostToDevice, S));
+        CK(cudaEventRecord(st.ev, S));
+    } else {  // rows as they are, alpha too
+        r.nc = im.nc;
+        r.pitch = src_rb;
+        r.bytes = DB(src_rb * im.h);
+        CK(cudaMemcpy2DAsync(r.bytes.p, src_rb, base, step, src_rb, im.h, cudaMemcpyHostToDevice, S));
+        CK(cudaStreamSynchronize(S));
+    }
+    return r;
+}
+
+D unpack(const RawFrame& r) {
+    D out(r.w, r.h, 3);
+    LAUNCH(k_unpack, r.w, r.h, 1, static_cast<const unsigned char*>(r.bytes.p), r.pitch, r.depth, r.nc, r.flip,
+           out.p, r.w, r.h);
+    return out;
+}
+
+D upload_host(const HostImage& im) { return unpack(upload_raw(im)); }
+
+__global__ void k_gather(const float* v, size_t plane, int C, const uint32_t* idx, size_t N, float* out) {
+    const size_t j = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (j >= N) return;
+    const uint32_t i = idx[j];
+    for (int k = 0; k < C; ++k) out[k * N + j] = v[k * plane + i];
+}
+
+__global__ void k_valid(const float* nerr, unsigned char* out, size_t n) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = nerr[i] < 1.3f;
+}
+
+// The statistics' sample pixels, on the GPU too.
+struct GSamples {
+    Samples s;
+    DB idx;
+};
+
+GSamples gsamples(const Img& luma_h, const Bands& b, const std::vector<uint8_t>* valid) {
+    GSamples g;
+    g.s = band_samples(luma_h, b, valid);
+    g.idx = DB(g.s.index.size() * sizeof(uint32_t));
+    if (g.idx.n) CK(cudaMemcpyAsync(g.idx.p, g.s.index.data(), g.idx.n, cudaMemcpyHostToDevice, S));
+    CK(cudaStreamSynchronize(S));  // g.s.index may move with g
+    return g;
+}
+
+// band_profile, with only the sampled values downloaded
+std::vector<float> profile(const D& values, const GSamples& g, Stat stat) {
+    const size_t N = g.s.index.size();
+    std::vector<float> vals(N * values.c);
+    if (N) {
+        DB out(vals.size() * sizeof(float));
+        k_gather<<<unsigned((N + 255) / 256), 256, 0, S>>>(values.p, values.plane(), values.c,
+                                                          static_cast<const uint32_t*>(g.idx.p), N,
+                                                          static_cast<float*>(out.p));
+        CK(cudaMemcpyAsync(vals.data(), out.p, out.n, cudaMemcpyDeviceToHost, S));
+        CK(cudaStreamSynchronize(S));
+    }
+    return profile_from_samples(vals.data(), values.c, g.s, stat);
+}
+
 D mean(const D& t) {
     D out(t.w, t.h, 1);
     LAUNCH(k_mean, t.w, t.h, 1, t.p, out.p, t.w, t.h, t.c);
@@ -769,7 +949,38 @@ D wavelet_pass(const D& o, const D* pilot, const D& luma, const std::vector<Prof
     return result;
 }
 
+std::mutex gpu_mutex;  // one denoise at a time on the GPU (instances render in parallel)
+
 }  // namespace
+
+class FrameCache {
+public:
+    struct Entry {
+        uint64_t key;
+        RawFrame raw;
+        uint64_t used;
+    };
+    std::vector<Entry> entries;
+    uint64_t gen = 0;
+    size_t hits = 0, misses = 0;
+
+    ~FrameCache() {
+        std::lock_guard<std::mutex> lock(gpu_mutex);
+        entries.clear();
+        if (S) cudaStreamSynchronize(S);
+    }
+    Entry* find(uint64_t key) {
+        for (auto& e : entries)
+            if (e.key == key) return &e;
+        return nullptr;
+    }
+    void keep_used() {  // after a render: drop what it didn't use
+        entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const Entry& e) { return e.used != gen; }),
+                      entries.end());
+    }
+};
+
+std::shared_ptr<FrameCache> make_frame_cache() { return std::shared_ptr<FrameCache>(new FrameCache); }
 
 bool cuda_available(std::string* err) {
     int n = 0;
@@ -781,29 +992,49 @@ bool cuda_available(std::string* err) {
     return true;
 }
 
-bool denoise_cuda(const Img& ref_h, const std::vector<Neighbour>& nb_in, const Params& p,
-                  const std::function<bool()>& cancelled, Img& out, std::string* err) {
-    if (!cuda_available(err)) return false;
-    const char* dev = std::getenv("FLOMFY_DENOISE_GPU");
-    static std::mutex gpu_mutex;  // one denoise at a time on the GPU (instances render in parallel)
-    std::lock_guard<std::mutex> lock(gpu_mutex);
+static bool denoise_cuda_once(const HostImage& ref_h, const std::vector<Frame>& nb_in, const Params& p,
+                              const std::function<bool()>& cancelled, Img& out, std::string* err,
+                              FrameCache* cache) {
     try {
-        CK(cudaSetDevice(dev ? std::atoi(dev) : 0));
-        if (!S) CK(cudaStreamCreateWithFlags(&S, cudaStreamNonBlocking));
         const int w = ref_h.w, h = ref_h.h;
         const int n_side = std::max(0, p.frames);
-        D ref = upload(ref_h);
+        tmark("wait");
+        // a frame onto the GPU: from the cache when its pixels are there already
+        auto load = [&](const HostImage& im) -> D {
+            if (!cache) return upload_host(im);
+            const uint64_t key = content_hash(im);
+            timing::mark("hash");
+            if (FrameCache::Entry* e = cache->find(key)) {
+                e->used = cache->gen;
+                ++cache->hits;
+                return unpack(e->raw);
+            }
+            ++cache->misses;
+            RawFrame raw = upload_raw(im);
+            D d = unpack(raw);
+            cache->entries.push_back({key, std::move(raw), cache->gen});
+            return d;
+        };
+        D ref = load(ref_h);
+        tmark("upload");
         D luma = mean(ref);
         Img luma_h = download(luma);
         Bands bands = band_edges(luma_h);
+        GSamples all;  // the statistics' pixels: all of them, and only the valid ones (made when needed)
+        GSamples only_valid;
+        auto all_samples = [&]() -> const GSamples& {
+            if (all.s.index.empty()) all = gsamples(luma_h, bands, nullptr);
+            return all;
+        };
+        tmark("stats");
 
         // neighbours in denoise.py's order: -1, +1, -2, +2 ...
-        std::vector<Neighbour> nb;
+        std::vector<Frame> nb;
         const int reach = std::max(n_side, 1);
         for (int d = 1; d <= reach; ++d)
             for (int sgn : {-1, 1})
                 for (const auto& n : nb_in)
-                    if (n.offset == sgn * d && n.rgb && n.rgb->w == w && n.rgb->h == h) { nb.push_back(n); break; }
+                    if (n.offset == sgn * d && n.img.data && n.img.w == w && n.img.h == h) { nb.push_back(n); break; }
 
         D fused, neff, sigma, noise, obs, seen;  // obs / seen: for detail recovery
         std::vector<uint8_t> valid;
@@ -812,18 +1043,22 @@ bool denoise_cuda(const Img& ref_h, const std::vector<Neighbour>& nb_in, const P
             fused = copy(ref);
             neff = filled(w, h, 1, 1.f);
         } else {
-            FlowLuma fs = flow_setup(ref_h);
+            FlowLuma fs = flow_setup(luma_h);
             Pyramid pref = pyramid(flow_luma(ref, fs));
+            tmark("flow");
             struct Kept { int off; D wj, inside, d2; };
-            auto prepare = [&](const Neighbour& n) {
+            auto prepare = [&](const Frame& n) {
                 Kept k;
                 k.off = n.offset;
-                D rgb = upload(*n.rgb);
+                tmark("flow");
+                D rgb = load(n.img);
+                tmark("upload");
                 D fl = full_flow(pref, rgb, fs, w, h);
                 k.wj = warp_cubic(rgb, fl, &k.inside);
                 D d2(w, h, 3);
                 LAUNCH(k_diff2, w, h, 3, k.wj.p, ref.p, d2.p, w, h);
                 k.d2 = box(d2, MATCH_BOX);
+                tmark("flow");
                 return k;
             };
             // the nearest neighbours first: they measure what a match looks like
@@ -832,15 +1067,16 @@ bool denoise_cuda(const Img& ref_h, const std::vector<Neighbour>& nb_in, const P
                 if (std::abs(n.offset) == 1) nearest.push_back(prepare(n));
             std::vector<float> match;
             for (const auto& k : nearest) {
-                auto pr = band_profile(download(k.d2), luma_h, bands, MEDIAN);
+                auto pr = profile(k.d2, all_samples(), MEDIAN);
                 if (match.empty()) match = pr;
                 else for (size_t i = 0; i < pr.size(); ++i) match[i] = std::min(match[i], pr[i]);
             }
+            tmark("stats");
             Kept far_first;
             bool used_far_first = false;
             if (match.empty()) {  // no +-1 neighbour: the closest one measures
                 far_first = prepare(nb[0]);
-                match = band_profile(download(far_first.d2), luma_h, bands, MEDIAN);
+                match = profile(far_first.d2, all_samples(), MEDIAN);
                 used_far_first = true;
             }
             D match_px(w, h, 3);
@@ -856,13 +1092,15 @@ bool denoise_cuda(const Img& ref_h, const std::vector<Neighbour>& nb_in, const P
             const float tol = std::max(p.motion_tolerance, 1e-3f);
             auto accumulate = [&](const Kept& k) {
                 const int average = std::abs(k.off) <= n_side, near = std::abs(k.off) == 1;
+                tmark("flow");
                 LAUNCH(k_temporal, w, h, 1, ref.p, k.wj.p, k.inside.p, k.d2.p, match_px.p, acc.p, wsum.p, wsq.p,
                        noise.p, nerr.p, w, h, average, near, have_noise ? 0 : 1, tol);
                 if (near) have_noise = true;
+                tmark("temporal");
             };
             size_t ni = 0;
             for (const auto& n : nb) {
-                if (cancelled && cancelled()) { out = ref_h; return true; }  // aborted: no CPU fallback
+                if (cancelled && cancelled()) { out = Img(); return true; }  // aborted: no CPU fallback
                 if (std::abs(n.offset) == 1) {
                     accumulate(nearest[ni++]);
                 } else if (used_far_first && n.offset == nb[0].offset) {
@@ -885,16 +1123,24 @@ bool denoise_cuda(const Img& ref_h, const std::vector<Neighbour>& nb_in, const P
                 }
             }
             nearest.clear();
+            tmark("temporal");
             fused = D(w, h, 3);
             neff = D(w, h, 1);
             LAUNCH(k_finalize, w, h, 1, acc.p, wsum.p, wsq.p, fused.p, neff.p, w, h);
             if (have_noise) {
-                Img nerr_h = download(nerr);
                 valid.resize(size_t(w) * h);
+                {
+                    DB v(valid.size());
+                    k_valid<<<unsigned((valid.size() + 255) / 256), 256, 0, S>>>(
+                        nerr.p, static_cast<unsigned char*>(v.p), valid.size());
+                    CK(cudaMemcpyAsync(valid.data(), v.p, valid.size(), cudaMemcpyDeviceToHost, S));
+                    CK(cudaStreamSynchronize(S));
+                }
                 size_t good = 0;
-                for (size_t i = 0; i < valid.size(); ++i) good += (valid[i] = nerr_h.v[i] < 1.3f);
+                for (size_t i = 0; i < valid.size(); ++i) good += valid[i];
                 has_noise = double(good) / double(valid.size()) >= 0.05;
             }
+            tmark("stats");
         }
 
         // spatial, two passes
@@ -913,14 +1159,15 @@ bool denoise_cuda(const Img& ref_h, const std::vector<Neighbour>& nb_in, const P
             std::vector<Prof> profs;
             if (has_noise) {
                 D ncur = opp(noise, false);
+                only_valid = gsamples(luma_h, bands, &valid);
                 for (int level = 0; level < SCALES; ++level) {
                     D ns = atrous(ncur, level);
-                    profs.push_back(make_prof(band_profile(download(sub(ncur, ns)), luma_h, bands, MAD, &valid), 3, bands));
+                    profs.push_back(make_prof(profile(sub(ncur, ns), only_valid, MAD), 3, bands));
                     ncur = std::move(ns);
                 }
             } else {
                 D fine = sub(fused_opp, atrous(fused_opp, 0));
-                auto low = band_profile(download(box(sq(fine), 1)), luma_h, bands, LOW);
+                auto low = profile(box(sq(fine), 1), all_samples(), LOW);
                 std::vector<float> white(low.size());
                 for (size_t i = 0; i < low.size(); ++i) white[i] = std::sqrt(low[i] / QUIET_RATIO) / WHITE_SCALE[0];
                 for (int level = 0; level < SCALES; ++level) {
@@ -929,6 +1176,7 @@ bool denoise_cuda(const Img& ref_h, const std::vector<Neighbour>& nb_in, const P
                     profs.push_back(make_prof(pr, 3, bands));
                 }
             }
+            tmark("stats");
             D pilot = wavelet_pass(fused_opp, nullptr, luma, profs, g, has_noise ? &left : nullptr);
             if (p.detail <= 0 && p.sharpen <= 0) {
                 clean_opp = wavelet_pass(fused_opp, &pilot, luma, profs, g, has_noise ? &left : nullptr);
@@ -949,7 +1197,7 @@ bool denoise_cuda(const Img& ref_h, const std::vector<Neighbour>& nb_in, const P
         D clean = opp(clean_opp, true);
         if (p.shadow_lift > 0) {
             if (!sigma.p) {  // a single still: the finest scale's spread stands in for the raw noise
-                auto prof = band_profile(download(sub(ref, box(ref, 1))), luma_h, bands, MAD);
+                auto prof = profile(sub(ref, box(ref, 1)), all_samples(), MAD);
                 for (auto& x : prof) x *= 1.06f;
                 sigma = D(w, h, 3);
                 LAUNCH(k_per_pixel, w, h, 1, luma.p, sigma.p, w, h, make_prof(prof, 3, bands));
@@ -957,13 +1205,47 @@ bool denoise_cuda(const Img& ref_h, const std::vector<Neighbour>& nb_in, const P
             LAUNCH(k_unclip, w, h, 1, clean.p, sigma.p, w, h, p.shadow_lift);
         }
         CK(cudaGetLastError());
+        tmark("spatial");
         out = download(clean);
+        tmark("download");
         return true;
     } catch (const std::exception& e) {
         if (err) *err = e.what();
         cudaStreamSynchronize(S);
         return false;
     }
+}
+
+bool denoise_cuda(const HostImage& ref_h, const std::vector<Frame>& nb_in, const Params& p,
+                  const std::function<bool()>& cancelled, Img& out, std::string* err, FrameCache* cache) {
+    if (!cuda_available(err)) return false;
+    const char* dev = std::getenv("FLOMFY_DENOISE_GPU");
+    std::lock_guard<std::mutex> lock(gpu_mutex);
+    try {
+        CK(cudaSetDevice(dev ? std::atoi(dev) : 0));
+        if (!S) CK(cudaStreamCreateWithFlags(&S, cudaStreamNonBlocking));
+    } catch (const std::exception& e) {
+        if (err) *err = e.what();
+        return false;
+    }
+    if (cache) {
+        ++cache->gen;
+        cache->hits = cache->misses = 0;
+    }
+    bool ok = denoise_cuda_once(ref_h, nb_in, p, cancelled, out, err, cache);
+    if (!ok && cache && !cache->entries.empty()) {  // short of GPU memory? again, with nothing kept
+        cache->entries.clear();
+        cudaGetLastError();
+        ++cache->gen;
+        timing::note("cache dropped (" + (err ? *err : std::string()) + ")");
+        ok = denoise_cuda_once(ref_h, nb_in, p, cancelled, out, err, cache);
+    }
+    if (cache) {
+        cache->keep_used();
+        if (!ok) cache->entries.clear();
+        timing::note("cache " + std::to_string(cache->hits) + " hits " + std::to_string(cache->misses) + " uploads");
+    }
+    return ok;
 }
 
 }  // namespace fd

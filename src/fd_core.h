@@ -3,7 +3,9 @@
 // No dependencies beyond the C++17 standard library.
 #pragma once
 
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <vector>
 
 namespace fd {
@@ -31,18 +33,54 @@ struct Params {
     float halo = 0.1f;           // how far sharpened edges may pass their neighbourhood's range
 };
 
-// A neighbouring frame: its offset from the frame being denoised (-3 .. +3 ...) and its RGB (3 planes,
-// same size as the reference).
-struct Neighbour {
-    int offset;
-    const Img* rgb;
+enum class Depth { U8, U16, Half, Float };
+inline int depth_bytes(Depth d) { return d == Depth::U8 ? 1 : (d == Depth::Float ? 4 : 2); }
+
+// A picture as the caller holds it: interleaved pixels, `nc` values each (1 grey, 3 RGB, 4 RGBA: the first
+// three are taken), rows `row_bytes` apart in memory starting at `data`. bottom_up: the first stored row is
+// the bottom of the picture (OpenFX). Nothing is copied: it must stay valid during denoise().
+struct HostImage {
+    const void* data = nullptr;
+    long row_bytes = 0;
+    int w = 0, h = 0, nc = 0;
+    Depth depth = Depth::Float;
+    bool bottom_up = false;
+    size_t pixel_bytes() const { return size_t(nc) * depth_bytes(depth); }
+    // the stored row s (0: the first in memory)
+    const unsigned char* stored_row(int s) const {
+        return static_cast<const unsigned char*>(data) + long(s) * row_bytes;
+    }
+    // the picture's row y, counted from the top
+    const unsigned char* row(int y) const { return stored_row(bottom_up ? h - 1 - y : y); }
 };
 
-// Denoise `ref` (3 planes, RGB) with the given neighbours (any order; those beyond params.frames, except
-// +-1, are ignored). Returns the denoised RGB (before mix / mask, which the caller applies).
-// `cancelled` is polled between steps; when it returns true the result is unspecified.
-Img denoise(const Img& ref, const std::vector<Neighbour>& neighbours, const Params& p,
-            const std::function<bool()>& cancelled = nullptr);
+// A neighbouring frame: its offset from the frame being denoised (-3 .. +3 ...) and its picture (the same
+// size as the reference).
+struct Frame {
+    int offset;
+    HostImage img;
+};
+
+// Frames kept on the GPU between renders (one per plugin instance): a frame whose pixels hash the same as a
+// kept one is not uploaded again. After each render only the frames that render used are kept.
+class FrameCache;
+std::shared_ptr<FrameCache> make_frame_cache();
+
+// Denoise `ref` with the given neighbours (any order; those beyond params.frames, except +-1, are ignored).
+// Returns the denoised RGB planes, top row first (before mix / mask, which the caller applies).
+// `cancelled` is polled between steps; when it returns true the result is unspecified (may be empty).
+// `cache`: optional, see FrameCache (the GPU path only).
+Img denoise(const HostImage& ref, const std::vector<Frame>& neighbours, const Params& p,
+            const std::function<bool()>& cancelled = nullptr, FrameCache* cache = nullptr);
+
+// 64-bit hash of a picture's pixels (row padding left out) and of its size and format.
+uint64_t content_hash(const HostImage& im);
+
+// RGB planes of a host picture (grey repeated), top row first.
+Img to_img(const HostImage& im);
+
+// f(begin, end) over rows [0, rows) on the worker pool (the calling thread works too).
+void parallel_rows(int rows, const std::function<void(int, int)>& f);
 
 // The worker pool size (default: hardware threads). 0 = default.
 void set_threads(int n);
