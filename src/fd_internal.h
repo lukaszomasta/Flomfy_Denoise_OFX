@@ -1,6 +1,8 @@
 // Shared between the CPU (fd_core.cpp) and CUDA (fd_cuda.cu) paths: constants and the host-side statistics.
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -19,6 +21,18 @@ constexpr int SCALES = 4;
 constexpr int MATCH_BOX = 2;
 constexpr float WHITE_SCALE[4] = {0.8906f, 0.2008f, 0.0856f, 0.0415f};
 constexpr float QUIET_RATIO = 0.583f;
+constexpr float CUBIC_A = -0.75f;     // frames are moved onto the reference with cubic convolution
+// detail recovery / sharpening (see denoise.py)
+constexpr float AGREE_FLOOR = 0.5f;
+constexpr float COH_LO = 0.3f, COH_HI = 0.7f;
+constexpr float SHARPEN_SNR = 4.f;
+
+inline float sharpen_weight(float size, int level) {
+    const float centre = std::log2(std::max(size, 0.5f));
+    const float d = (level - centre) / 0.75f;
+    return std::exp(-0.5f * d * d);
+}
+inline int halo_radius(float size) { return std::max(1, int(std::floor(size + 0.5f))); }
 
 struct Bands {
     float edges[BANDS + 1];

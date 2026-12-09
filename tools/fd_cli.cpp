@@ -10,8 +10,8 @@
 #include "../src/fd_core.h"
 
 int main(int argc, char** argv) {
-    if (argc < 9) { std::cerr << "usage: fd_cli in.raw out.raw ref frames amount chroma tol shadow [threads]\n"; return 2; }
-    if (argc > 9) fd::set_threads(std::atoi(argv[9]));
+    if (argc < 9) { std::cerr << "usage: fd_cli in.raw out.raw ref frames amount chroma tol shadow [threads [detail sharpen size halo]]\n"; return 2; }
+    if (argc > 9 && std::atoi(argv[9]) > 0) fd::set_threads(std::atoi(argv[9]));
     std::ifstream f(argv[1], std::ios::binary);
     int32_t n, h, w;
     f.read((char*)&n, 4); f.read((char*)&h, 4); f.read((char*)&w, 4);
@@ -26,6 +26,10 @@ int main(int argc, char** argv) {
     fd::Params P;
     P.frames = std::atoi(argv[4]); P.amount = std::atof(argv[5]); P.chroma = std::atof(argv[6]);
     P.motion_tolerance = std::atof(argv[7]); P.shadow_lift = std::atof(argv[8]);
+    if (argc > 13) {
+        P.detail = std::atof(argv[10]); P.sharpen = std::atof(argv[11]);
+        P.sharpen_size = std::atof(argv[12]); P.halo = std::atof(argv[13]);
+    }
     std::vector<fd::Neighbour> nb;
     for (int i = 0; i < n; ++i) if (i != ref) nb.push_back({i - ref, &frames[i]});
     auto t0 = std::chrono::steady_clock::now();

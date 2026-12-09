@@ -8,6 +8,12 @@ same pixels (checked in Nuke 17 against the test driver: identical; against the 
   and averaged where they agree (`motion tolerance`).
 - What noise is left is filtered at four scales of detail, in two passes (`amount`, `chroma`).
 - The noise is measured on the difference to the nearest frame, so texture is not taken for noise.
+- Neighbouring frames are resampled bicubic (cubic convolution), keeping ~96% of their fine detail
+  where bilinear kept ~76%.
+- `detail` gives back removed detail that is surely picture: detail that lines up (edges, hair) or that
+  the two nearest frames show too. Grain fails both tests, so it stays out.
+- `sharpen` / `sharpen size` sharpen brightness where detail stands well above the noise left (flat areas
+  and leftover grain are not sharpened); `halo` limits bright / dark rims (0: none).
 - `shadow lift` lowers shadows lifted by noise clipped at black. `output` noise shows what is removed.
 - Float, half (Flame), 16-bit and 8-bit; RGB or RGBA (alpha passes through).
 - Mask input (general context: Nuke, Flame) with `invert mask`; `mix`.

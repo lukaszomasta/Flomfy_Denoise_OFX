@@ -25,6 +25,10 @@ struct Params {
     int frames = 7;              // frames either side averaged (0: neighbours only measure the noise)
     float motion_tolerance = 1.f;
     float shadow_lift = 0.f;
+    float detail = 0.f;          // give back removed detail that is surely picture (0..1)
+    float sharpen = 0.f;         // noise-aware sharpening of brightness (0..2)
+    float sharpen_size = 1.f;    // pixels
+    float halo = 0.1f;           // how far sharpened edges may pass their neighbourhood's range
 };
 
 // A neighbouring frame: its offset from the frame being denoised (-3 .. +3 ...) and its RGB (3 planes,

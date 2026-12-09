@@ -290,6 +290,48 @@ static Img warp(const Img& img, const Img& flow, Img* inside) {
     return out;
 }
 
+// Cubic convolution (CUBIC_A) at x + flow, the position held to the frame and taps to its edge (denoise.warp).
+static inline void cubic_weights(float t, float w[4]) {
+    const float a = CUBIC_A;
+    auto near_ = [a](float x) { return ((a + 2) * x - (a + 3)) * x * x + 1; };
+    auto far_ = [a](float x) { return ((a * x - 5 * a) * x + 8 * a) * x - 4 * a; };
+    w[0] = far_(t + 1); w[1] = near_(t); w[2] = near_(1 - t); w[3] = far_(2 - t);
+}
+
+static Img warp_cubic(const Img& img, const Img& flow, Img* inside) {
+    const int w = img.w, h = img.h;
+    Img out(w, h, img.c);
+    if (inside) *inside = Img(w, h, 1);
+    const float *fx = flow.ch(0), *fy = flow.ch(1);
+    par_rows(h, [&](int y) {
+        for (int x = 0; x < w; ++x) {
+            size_t i = size_t(y) * w + x;
+            float sx = x + fx[i], sy = y + fy[i];
+            float cx = std::clamp(sx, 0.f, float(w - 1)), cy = std::clamp(sy, 0.f, float(h - 1));
+            float x0f = std::floor(cx), y0f = std::floor(cy);
+            float wx[4], wy[4];
+            cubic_weights(cx - x0f, wx);
+            cubic_weights(cy - y0f, wy);
+            int x0 = int(x0f), y0 = int(y0f), xs[4];
+            for (int t = 0; t < 4; ++t) xs[t] = std::clamp(x0 + t - 1, 0, w - 1);
+            for (int k = 0; k < img.c; ++k) {
+                const float* p = img.ch(k);
+                float acc = 0;
+                for (int j = 0; j < 4; ++j) {
+                    const float* row = p + size_t(std::clamp(y0 + j - 1, 0, h - 1)) * w;
+                    float r = 0;
+                    for (int t = 0; t < 4; ++t) r += row[xs[t]] * wx[t];
+                    acc += r * wy[j];
+                }
+                out.ch(k)[i] = acc;
+            }
+            if (inside)
+                inside->ch(0)[i] = (sx >= -0.5f && sx <= w - 0.5f && sy >= -0.5f && sy <= h - 0.5f) ? 1.f : 0.f;
+        }
+    });
+    return out;
+}
+
 // Average of s x s blocks (avg_pool2d(s), size floored).
 static Img avg_pool(const Img& t, int s) {
     Img out(t.w / s, t.h / s, t.c);
@@ -560,6 +602,7 @@ static Img full_flow(const Img& lref, const Img& lother, const FlowLuma& f, int 
 
 struct Temporal {
     Img fused, neff, sigma, noise;
+    std::vector<std::pair<Img, Img>> nearest;  // the +-1 neighbours moved onto the frame, and where they fell inside
     std::vector<uint8_t> valid;
     bool has_noise = false;
 };
@@ -591,7 +634,7 @@ static Temporal temporal(const Img& ref, const std::vector<Neighbour>& nb_in, in
         Img fl = full_flow(lref, flow_luma(*n.rgb, fs), fs, w, h);
         W x;
         x.off = n.offset;
-        x.wj = warp(*n.rgb, fl, &x.inside);
+        x.wj = warp_cubic(*n.rgb, fl, &x.inside);
         Img diff2(w, h, 3);
         for (int k = 0; k < 3; ++k) {
             const float *a = x.wj.ch(k), *b = ref.ch(k);
@@ -658,6 +701,8 @@ static Temporal temporal(const Img& ref, const std::vector<Neighbour>& nb_in, in
             T.neff.ch(0)[i] = s * s / wsq.ch(0)[i];
         }
     });
+    for (auto& x : warped)
+        if (std::abs(x.off) == 1) T.nearest.emplace_back(std::move(x.wj), std::move(x.inside));
     if (have_noise) {
         T.noise = std::move(noise);
         T.valid.resize(size_t(w) * h);
@@ -721,12 +766,36 @@ static Img sq(const Img& a) {
     return o;
 }
 
+// Detail recovery and sharpening, final pass, brightness (opponent channel 0) only. See denoise.py.
+struct Look {
+    float detail = 0, sharpen = 0, size = 1;
+    const Img* obs = nullptr;   // K planes: the raw frame's and its nearest neighbours' brightness
+    const Img* seen = nullptr;  // K planes: 1 where that frame has the pixel
+};
+
+static Img channel(const Img& t, int k) {
+    Img o(t.w, t.h, 1);
+    std::copy(t.ch(k), t.ch(k) + t.plane(), o.v.begin());
+    return o;
+}
+
+// Returns the filtered image; with a look that sharpens, `plain` gets the brightness without the sharpening.
 static Img wavelet_pass(const Img& opp, const Img* pilot, const Img& luma, const Bands& bands,
-                        const std::vector<std::vector<float>>& profiles, const float gains[3], const Img* left) {
+                        const std::vector<std::vector<float>>& profiles, const float gains[3], const Img* left,
+                        const Look* look = nullptr, Img* plain = nullptr) {
     const int w = opp.w, h = opp.h;
     Img cur = opp, pcur;
     if (pilot) pcur = *pilot;
     Img result(w, h, 3, 0.f);
+    Img obs;
+    std::vector<std::pair<int, int>> pairs;
+    if (look && look->obs) {
+        obs = *look->obs;
+        for (int a = 0; a < obs.c; ++a)
+            for (int b = a + 1; b < obs.c; ++b) pairs.emplace_back(a, b);
+    }
+    const bool sharpening = look && look->sharpen > 0 && plain;
+    if (sharpening) *plain = Img(w, h, 1, 0.f);
     for (int level = 0; level < SCALES; ++level) {
         Img smooth = atrous_smooth(cur, level);
         Img detail = sub(cur, smooth);
@@ -741,28 +810,132 @@ static Img wavelet_pass(const Img& opp, const Img* pilot, const Img& luma, const
         } else {
             energy = box(sq(detail), 1);
         }
+        // the look's planes for this scale
+        Img fe, J, P, PW;
+        if (look && look->detail > 0) {
+            Img d0 = channel(detail, 0);
+            fe = box(sq(d0), 1);
+            Img gx, gy;
+            grad(d0, gx, gy);
+            J = Img(w, h, 3);
+            for (size_t i = 0; i < d0.plane(); ++i) {
+                J.ch(0)[i] = gx.v[i] * gx.v[i];
+                J.ch(1)[i] = gx.v[i] * gy.v[i];
+                J.ch(2)[i] = gy.v[i] * gy.v[i];
+            }
+            const auto kl = gauss(1.5f * float(1 << level));
+            J = sep_blur(J, kl);
+            if (!obs.v.empty()) {
+                Img osmooth = atrous_smooth(obs, level);
+                Img od = sub(obs, osmooth);
+                obs = std::move(osmooth);
+                Img pr(w, h, 2, 0.f);
+                const Img& sn = *look->seen;
+                par_rows(h, [&](int y) {
+                    for (size_t i = size_t(y) * w, e = i + w; i < e; ++i) {
+                        float p = 0, q = 0;
+                        for (auto [a, b] : pairs) {
+                            float s2 = sn.ch(a)[i] * sn.ch(b)[i];
+                            p += od.ch(a)[i] * od.ch(b)[i] * s2;
+                            q += s2;
+                        }
+                        pr.ch(0)[i] = p;
+                        pr.ch(1)[i] = q;
+                    }
+                });
+                P = sep_blur(pr, kl);
+            }
+        }
+        const float sw = look ? sharpen_weight(look->size, level) : 0.f;
         par_rows(h, [&](int y) {
             for (size_t i = size_t(y) * w, e = i + w; i < e; ++i) {
                 float l = left ? left->ch(0)[i] : 1.f;
+                float keeps[3];
                 for (int k = 0; k < 3; ++k) {
                     float s = sig.ch(k)[i] * l * gains[k];
                     // the box filter's running sums can leave a squared value a hair below 0
                     float np = s * s, en = std::max(energy.ch(k)[i], 0.f);
-                    float keep = pilot ? en / std::max(en + np, 1e-20f)
-                                       : std::clamp((en - np) / std::max(en, 1e-20f), 0.f, 1.f);
-                    result.ch(k)[i] += detail.ch(k)[i] * keep;
+                    keeps[k] = pilot ? en / std::max(en + np, 1e-20f)
+                                     : std::clamp((en - np) / std::max(en, 1e-20f), 0.f, 1.f);
                 }
+                if (look) {
+                    float k0 = keeps[0];
+                    const float ln = sig.ch(0)[i] * l, np0 = (ln * gains[0]) * (ln * gains[0]);
+                    if (look->detail > 0) {
+                        float f = std::max(fe.ch(0)[i], 0.f);
+                        float stands = std::clamp((f - np0) / std::max(f, 1e-20f), 0.f, 1.f);
+                        float a = J.ch(0)[i], b = J.ch(1)[i], c = J.ch(2)[i];
+                        float coh = std::clamp(((a - c) * (a - c) + 4 * b * b) / std::max((a + c) * (a + c), 1e-30f), 0.f, 1.f);
+                        float sure = std::clamp((coh - COH_LO) / (COH_HI - COH_LO), 0.f, 1.f) * stands;
+                        if (!P.v.empty()) {
+                            float pw = P.ch(1)[i];
+                            float picture = pw > 0.25f ? P.ch(0)[i] / std::max(pw, 1e-3f) : 0.f;
+                            float s0 = sig.ch(0)[i];
+                            float held = std::max(picture - AGREE_FLOOR * s0 * s0, 0.f);
+                            sure = std::max(sure, held / std::max(held + np0, 1e-20f));
+                        }
+                        k0 += look->detail * sure * (1 - k0);
+                    }
+                    if (sharpening) plain->ch(0)[i] += detail.ch(0)[i] * k0;
+                    if (look->sharpen > 0 && sw > 0.01f) {
+                        float pe = std::max(energy.ch(0)[i], 0.f);
+                        float snr = pe / std::max(pe + SHARPEN_SNR * ln * ln, 1e-20f);
+                        k0 *= 1 + look->sharpen * sw * snr;
+                    }
+                    keeps[0] = k0;
+                }
+                for (int k = 0; k < 3; ++k) result.ch(k)[i] += detail.ch(k)[i] * keeps[k];
             }
         });
         cur = std::move(smooth);
     }
     for (size_t i = 0; i < result.v.size(); ++i) result.v[i] += cur.v[i];
+    if (sharpening)
+        for (size_t i = 0; i < plain->v.size(); ++i) plain->v[i] += cur.v[i];
     return result;
 }
 
+// Sharpened brightness (opp channel 0) held within plain's neighbourhood range, widened by halo of it.
+static void limit_halos(Img& opp, const Img& plain, float halo, float size) {
+    const int r = halo_radius(size), w = plain.w, h = plain.h;
+    auto filt = [&](const Img& t, bool mx) {
+        Img a(w, h, 1), o(w, h, 1);
+        par_rows(h, [&](int y) {
+            const float* row = t.ch(0) + size_t(y) * w;
+            for (int x = 0; x < w; ++x) {
+                float m = row[x];
+                for (int d = -r; d <= r; ++d) {
+                    float v = row[std::clamp(x + d, 0, w - 1)];
+                    m = mx ? std::max(m, v) : std::min(m, v);
+                }
+                a.ch(0)[size_t(y) * w + x] = m;
+            }
+        });
+        par_rows(h, [&](int y) {
+            for (int x = 0; x < w; ++x) {
+                float m = a.ch(0)[size_t(y) * w + x];
+                for (int d = -r; d <= r; ++d) {
+                    float v = a.ch(0)[size_t(std::clamp(y + d, 0, h - 1)) * w + x];
+                    m = mx ? std::max(m, v) : std::min(m, v);
+                }
+                o.ch(0)[size_t(y) * w + x] = m;
+            }
+        });
+        return o;
+    };
+    Img hi = filt(plain, true), lo = filt(plain, false);
+    float* v = opp.ch(0);
+    for (size_t i = 0; i < plain.plane(); ++i) {
+        float room = (hi.v[i] - lo.v[i]) * halo;
+        v[i] = std::min(std::max(v[i], lo.v[i] - room), hi.v[i] + room);
+    }
+}
+
 static Img spatial(const Img& opp, const Img& luma, const Img& neff, float amount, float chroma,
-                   const Img* noise, const std::vector<uint8_t>* valid) {
-    if (amount <= 0) return opp;
+                   const Img* noise, const std::vector<uint8_t>* valid, const Params& p, const Img* obs,
+                   const Img* seen) {
+    if (amount <= 0 && p.sharpen <= 0) return opp;
+    amount = std::max(amount, 0.f);
     Bands bands = band_edges(luma);
     const float gains[3] = {amount, amount * chroma, amount * chroma};
     Img left;
@@ -790,7 +963,20 @@ static Img spatial(const Img& opp, const Img& luma, const Img& neff, float amoun
         }
     }
     Img pilot = wavelet_pass(opp, nullptr, luma, bands, profiles, gains, noise ? &left : nullptr);
-    return wavelet_pass(opp, &pilot, luma, bands, profiles, gains, noise ? &left : nullptr);
+    if (p.detail <= 0 && p.sharpen <= 0)
+        return wavelet_pass(opp, &pilot, luma, bands, profiles, gains, noise ? &left : nullptr);
+    Look look;
+    look.detail = p.detail;
+    look.sharpen = p.sharpen;
+    look.size = p.sharpen_size;
+    if (noise && obs) {
+        look.obs = obs;
+        look.seen = seen;
+    }
+    Img plain;
+    Img out = wavelet_pass(opp, &pilot, luma, bands, profiles, gains, noise ? &left : nullptr, &look, &plain);
+    if (p.sharpen > 0) limit_halos(out, plain, p.halo, p.sharpen_size);
+    return out;
 }
 
 // ------------------------------------------------------------------ black clipping
@@ -830,8 +1016,24 @@ Img denoise_cpu(const Img& ref, const std::vector<Neighbour>& neighbours, const 
     }
     Img noise_opp;
     if (use_noise) noise_opp = to_opp(T.noise);
+    Img obs, seen;  // brightness of the raw frame and its nearest neighbours, for detail recovery
+    if (p.detail > 0 && !T.nearest.empty()) {
+        const int K = 1 + int(T.nearest.size());
+        obs = Img(ref.w, ref.h, K);
+        seen = Img(ref.w, ref.h, K, 1.f);
+        auto bright = [&](const Img& rgb, int k) {
+            Img o = to_opp(rgb);
+            std::copy(o.ch(0), o.ch(0) + o.plane(), obs.ch(k));
+        };
+        bright(ref, 0);
+        for (int k = 1; k < K; ++k) {
+            bright(T.nearest[k - 1].first, k);
+            std::copy(T.nearest[k - 1].second.v.begin(), T.nearest[k - 1].second.v.end(), seen.ch(k));
+        }
+    }
     Img clean = from_opp(spatial(to_opp(T.fused), luma, T.neff, p.amount, p.chroma,
-                                 use_noise ? &noise_opp : nullptr, use_noise ? &T.valid : nullptr));
+                                 use_noise ? &noise_opp : nullptr, use_noise ? &T.valid : nullptr, p,
+                                 obs.v.empty() ? nullptr : &obs, obs.v.empty() ? nullptr : &seen));
     if (p.shadow_lift > 0) {
         Img sigma = T.sigma;
         if (sigma.v.empty()) {  // a single still: the finest scale's spread stands in for the raw noise

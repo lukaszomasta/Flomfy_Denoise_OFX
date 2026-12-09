@@ -22,6 +22,10 @@ const char* kChroma = "chroma";
 const char* kFrames = "frames";
 const char* kTolerance = "motionTolerance";
 const char* kShadowLift = "shadowLift";
+const char* kDetail = "detail";
+const char* kSharpen = "sharpen";
+const char* kSharpenSize = "sharpenSize";
+const char* kHalo = "halo";
 const char* kInvertMask = "invertMask";
 const char* kMix = "mix";
 const char* kMaskClip = "Mask";
@@ -142,6 +146,10 @@ public:
         frames_ = fetchIntParam(kFrames);
         tolerance_ = fetchDoubleParam(kTolerance);
         shadow_ = fetchDoubleParam(kShadowLift);
+        detail_ = fetchDoubleParam(kDetail);
+        sharpen_ = fetchDoubleParam(kSharpen);
+        size_ = fetchDoubleParam(kSharpenSize);
+        halo_ = fetchDoubleParam(kHalo);
         invert_ = mask_ ? fetchBooleanParam(kInvertMask) : nullptr;
         mix_ = fetchDoubleParam(kMix);
     }
@@ -166,7 +174,7 @@ private:
 
     OFX::Clip *dst_, *src_, *mask_;
     OFX::ChoiceParam* output_;
-    OFX::DoubleParam *amount_, *chroma_, *tolerance_, *shadow_, *mix_;
+    OFX::DoubleParam *amount_, *chroma_, *tolerance_, *shadow_, *mix_, *detail_, *sharpen_, *size_, *halo_;
     OFX::IntParam* frames_;
     OFX::BooleanParam* invert_;
 };
@@ -174,7 +182,7 @@ private:
 bool FlomfyDenoise::isIdentity(const OFX::IsIdentityArguments& args, OFX::Clip*& clip, double& time) {
     const double t = args.time;
     const bool nothing = amount_->getValueAtTime(t) <= 0 && frames_->getValueAtTime(t) <= 0 &&
-                         shadow_->getValueAtTime(t) <= 0;
+                         shadow_->getValueAtTime(t) <= 0 && sharpen_->getValueAtTime(t) <= 0;
     int out = 0;
     output_->getValueAtTime(t, out);
     if (out == 0 && (mix_->getValueAtTime(t) <= 0 || nothing)) {
@@ -216,6 +224,10 @@ void FlomfyDenoise::render(const OFX::RenderArguments& args) {
     P.frames = frames_->getValueAtTime(t);
     P.motion_tolerance = float(tolerance_->getValueAtTime(t));
     P.shadow_lift = float(shadow_->getValueAtTime(t));
+    P.detail = float(detail_->getValueAtTime(t));
+    P.sharpen = float(sharpen_->getValueAtTime(t));
+    P.sharpen_size = float(size_->getValueAtTime(t));
+    P.halo = float(halo_->getValueAtTime(t));
     const float mix = float(mix_->getValueAtTime(t));
     const bool invert = invert_ && invert_->getValueAtTime(t);
     int out_mode = 0;
@@ -374,6 +386,21 @@ void FlomfyDenoiseFactory::describeInContext(OFX::ImageEffectDescriptor& desc, O
         "Lowers milky, noise-lifted shadows by what noise clipped at black adds (1: all of it). Leave at 0 for "
         "plates whose blacks are right.",
         0.0, 0.0, 1.0, 0.0, 1.0);
+    dbl(kDetail, "detail",
+        "Gives back fine detail the filter took for noise where it is sure it is picture: detail that lines up "
+        "(edges, hair, threads) or that the nearest frames show too. 1: all of it.",
+        0.0, 0.0, 1.0, 0.0, 1.0);
+    dbl(kSharpen, "sharpen",
+        "Sharpens brightness where the detail stands well above the noise left, so flat areas and leftover grain "
+        "are not sharpened.",
+        0.0, 0.0, 2.0, 0.0, 2.0);
+    dbl(kSharpenSize, "sharpen size",
+        "Size of the detail sharpened, in pixels: 1 crisp fine detail, 4 and up larger forms (local contrast).",
+        1.0, 0.5, 8.0, 0.5, 8.0);
+    dbl(kHalo, "halo",
+        "How far sharpened edges may go past the brightest and darkest pixels near them (as a part of their "
+        "range). 0: no bright or dark rims.",
+        0.1, 0.0, 1.0, 0.0, 1.0);
 
     if (context == OFX::eContextGeneral) {
         OFX::BooleanParamDescriptor* inv = desc.defineBooleanParam(kInvertMask);

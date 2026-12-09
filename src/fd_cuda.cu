@@ -118,7 +118,7 @@ __global__ void k_box_v(const float* in, float* out, int w, int h, int r) {
 
 struct Kern {
     int r;
-    float k[24];
+    float k[64];
 };
 
 __global__ void k_sep_h(const float* in, float* out, int w, int h, Kern K) {
@@ -401,6 +401,139 @@ __global__ void k_unclip(float* v, const float* sigma, int w, int h, float stren
     }
 }
 
+// ------------------------------------------------------------------ cubic warp, detail recovery, sharpening
+
+__device__ __forceinline__ void cubic_w(float t, float w[4]) {
+    const float a = CUBIC_A;
+    auto nr = [a](float x) { return ((a + 2) * x - (a + 3)) * x * x + 1; };
+    auto fr = [a](float x) { return ((a * x - 5 * a) * x + 8 * a) * x - 4 * a; };
+    w[0] = fr(t + 1); w[1] = nr(t); w[2] = nr(1 - t); w[3] = fr(2 - t);
+}
+
+__global__ void k_warp_cubic(const float* img, const float* flow, float* out, float* inside, int w, int h, int c) {
+    XY;
+    const size_t pl = size_t(w) * h;
+    float sx = x + flow[i], sy = y + flow[i + pl];
+    float cx = clampf(sx, 0.f, float(w - 1)), cy = clampf(sy, 0.f, float(h - 1));
+    float x0f = floorf(cx), y0f = floorf(cy);
+    float wx[4], wy[4];
+    cubic_w(cx - x0f, wx);
+    cubic_w(cy - y0f, wy);
+    int x0 = int(x0f), y0 = int(y0f), xs[4];
+    for (int t = 0; t < 4; ++t) xs[t] = clampi(x0 + t - 1, 0, w - 1);
+    for (int k = 0; k < c; ++k) {
+        const float* p = img + k * pl;
+        float acc = 0;
+        for (int j = 0; j < 4; ++j) {
+            const float* row = p + size_t(clampi(y0 + j - 1, 0, h - 1)) * w;
+            float r = 0;
+            for (int t = 0; t < 4; ++t) r += row[xs[t]] * wx[t];
+            acc += r * wy[j];
+        }
+        out[i + k * pl] = acc;
+    }
+    if (inside) inside[i] = (sx >= -0.5f && sx <= w - 0.5f && sy >= -0.5f && sy <= h - 0.5f) ? 1.f : 0.f;
+}
+
+// opponent brightness of rgb into plane `k` of out
+__global__ void k_bright(const float* rgb, float* out, int w, int h) {
+    XY;
+    const size_t pl = size_t(w) * h;
+    out[i] = OPPm[0][0] * rgb[i] + OPPm[0][1] * rgb[i + pl] + OPPm[0][2] * rgb[i + 2 * pl];
+}
+
+// structure tensor products of d (one plane)
+__global__ void k_cohprod(const float* d, float* J, int w, int h) {
+    XY;
+    const size_t pl = size_t(w) * h;
+    float gx = gx_at(d, w, x, y), gy = gy_at(d, w, h, x, y);
+    J[i] = gx * gx;
+    J[i + pl] = gx * gy;
+    J[i + 2 * pl] = gy * gy;
+}
+
+// sum over frame pairs of their detail products where both have the pixel, and how many pairs do
+__global__ void k_pairs(const float* od, const float* seen, float* out, int w, int h, int K) {
+    XY;
+    const size_t pl = size_t(w) * h;
+    float p = 0, q = 0;
+    for (int a = 0; a < K; ++a)
+        for (int b = a + 1; b < K; ++b) {
+            float s2 = seen[i + a * pl] * seen[i + b * pl];
+            p += od[i + a * pl] * od[i + b * pl] * s2;
+            q += s2;
+        }
+    out[i] = p;
+    out[i + pl] = q;
+}
+
+// final pass with the look: as k_keep (pilot), then recovery / sharpening of channel 0
+__global__ void k_keep_look(const float* detail, const float* energy, const float* luma, const float* left,
+                            const float* fe, const float* J, const float* P, float* result, float* plain, int w,
+                            int h, Prof Pr, float g0, float g1, float g2, float det, float sharpen, float sw) {
+    XY;
+    const size_t pl = size_t(w) * h;
+    const float l = left ? left[i] : 1.f;
+    const float gains[3] = {g0, g1, g2};
+    float keeps[3];
+    for (int k = 0; k < 3; ++k) {
+        float s = prof_at(Pr, luma[i], k) * l * gains[k];
+        float np = s * s, en = fmaxf(energy[i + k * pl], 0.f);
+        keeps[k] = en / fmaxf(en + np, 1e-20f);
+    }
+    const float s0 = prof_at(Pr, luma[i], 0), ln = s0 * l, np0 = (ln * g0) * (ln * g0);
+    float k0 = keeps[0];
+    if (det > 0) {
+        float f = fmaxf(fe[i], 0.f);
+        float stands = clampf((f - np0) / fmaxf(f, 1e-20f), 0.f, 1.f);
+        float a = J[i], b = J[i + pl], c = J[i + 2 * pl];
+        float coh = clampf(((a - c) * (a - c) + 4 * b * b) / fmaxf((a + c) * (a + c), 1e-30f), 0.f, 1.f);
+        float sure = clampf((coh - COH_LO) / (COH_HI - COH_LO), 0.f, 1.f) * stands;
+        if (P) {
+            float pw = P[i + pl];
+            float picture = pw > 0.25f ? P[i] / fmaxf(pw, 1e-3f) : 0.f;
+            float held = fmaxf(picture - AGREE_FLOOR * s0 * s0, 0.f);
+            sure = fmaxf(sure, held / fmaxf(held + np0, 1e-20f));
+        }
+        k0 += det * sure * (1 - k0);
+    }
+    if (plain) plain[i] += detail[i] * k0;
+    if (sharpen > 0 && sw > 0.01f) {
+        float pe = fmaxf(energy[i], 0.f);
+        float snr = pe / fmaxf(pe + SHARPEN_SNR * ln * ln, 1e-20f);
+        k0 *= 1 + sharpen * sw * snr;
+    }
+    keeps[0] = k0;
+    for (int k = 0; k < 3; ++k) result[i + k * pl] += detail[i + k * pl] * keeps[k];
+}
+
+__global__ void k_minmax_h(const float* in, float* out, int w, int h, int r, int mx) {
+    XY;
+    const float* row = in + size_t(y) * w;
+    float m = row[x];
+    for (int d = -r; d <= r; ++d) {
+        float v = row[clampi(x + d, 0, w - 1)];
+        m = mx ? fmaxf(m, v) : fminf(m, v);
+    }
+    out[i] = m;
+}
+
+__global__ void k_minmax_v(const float* in, float* out, int w, int h, int r, int mx) {
+    XY;
+    float m = in[i];
+    for (int d = -r; d <= r; ++d) {
+        float v = in[size_t(clampi(y + d, 0, h - 1)) * w + x];
+        m = mx ? fmaxf(m, v) : fminf(m, v);
+    }
+    out[i] = m;
+}
+
+__global__ void k_halo(float* v, const float* hi, const float* lo, int w, int h, float halo) {
+    XY;
+    float room = (hi[i] - lo[i]) * halo;
+    v[i] = fminf(fmaxf(v[i], lo[i] - room), hi[i] + room);
+}
+
 // ------------------------------------------------------------------ host wrappers
 
 D box(const D& t, int r) {
@@ -413,7 +546,7 @@ D box(const D& t, int r) {
 Kern kern(const std::vector<float>& k) {
     Kern K;
     K.r = int(k.size() - 1) / 2;
-    if (k.size() > 24) throw std::runtime_error("kernel too wide");
+    if (k.size() > 64) throw std::runtime_error("kernel too wide");
     for (size_t i = 0; i < k.size(); ++i) K.k[i] = k[i];
     return K;
 }
@@ -441,6 +574,13 @@ D warp(const D& img, const D& flow, D* inside) {
     D out(img.w, img.h, img.c);
     if (inside) *inside = D(img.w, img.h, 1);
     LAUNCH(k_warp, img.w, img.h, 1, img.p, flow.p, out.p, inside ? inside->p : nullptr, img.w, img.h, img.c);
+    return out;
+}
+
+D warp_cubic(const D& img, const D& flow, D* inside) {
+    D out(img.w, img.h, img.c);
+    if (inside) *inside = D(img.w, img.h, 1);
+    LAUNCH(k_warp_cubic, img.w, img.h, 1, img.p, flow.p, out.p, inside ? inside->p : nullptr, img.w, img.h, img.c);
     return out;
 }
 
@@ -543,6 +683,67 @@ D full_flow(const Pyramid& pref, const D& other_rgb, const FlowLuma& f, int w, i
 
 // ---- spatial
 
+struct Look {
+    float detail = 0, sharpen = 0, size = 1;
+    const D* obs = nullptr;   // K planes: raw frame's and nearest neighbours' brightness
+    const D* seen = nullptr;  // K planes: 1 where that frame has the pixel
+};
+
+// final pass with detail recovery / sharpening; plain gets the unsharpened brightness when sharpening
+D wavelet_look(const D& o, const D& pilot, const D& luma, const std::vector<Prof>& profs, const float g[3],
+               const D* left, const Look& look, D* plain) {
+    const int w = o.w, h = o.h;
+    D cur = copy(o), pcur = copy(pilot), obs;
+    if (look.obs) obs = copy(*look.obs);
+    D result = filled(w, h, 3, 0.f);
+    const bool sharpening = look.sharpen > 0;
+    if (sharpening) *plain = filled(w, h, 1, 0.f);
+    for (int level = 0; level < SCALES; ++level) {
+        D smooth = atrous(cur, level);
+        D detail = sub(cur, smooth);
+        D psmooth = atrous(pcur, level);
+        D energy = box(sq(sub(pcur, psmooth)), 1);
+        pcur = std::move(psmooth);
+        D fe, J, P;
+        if (look.detail > 0) {
+            fe = box(sq(detail), 1);  // channel 0 used
+            D Jr(w, h, 3);
+            LAUNCH(k_cohprod, w, h, 1, detail.p, Jr.p, w, h);
+            const Kern kl = kern(gauss(1.5f * float(1 << level)));
+            J = sep_blur(Jr, kl);
+            if (obs.p) {
+                D osmooth = atrous(obs, level);
+                D od = sub(obs, osmooth);
+                obs = std::move(osmooth);
+                D pr(w, h, 2);
+                LAUNCH(k_pairs, w, h, 1, od.p, look.seen->p, pr.p, w, h, od.c);
+                P = sep_blur(pr, kl);
+            }
+        }
+        LAUNCH(k_keep_look, w, h, 1, detail.p, energy.p, luma.p, left ? left->p : nullptr, fe.p, J.p, P.p,
+               result.p, sharpening ? plain->p : nullptr, w, h, profs[level], g[0], g[1], g[2], look.detail,
+               look.sharpen, sharpen_weight(look.size, level));
+        cur = std::move(smooth);
+    }
+    size_t n = result.plane() * 3;
+    LAUNCH1D(k_add, n, result.p, cur.p);
+    if (sharpening) {
+        size_t n1 = plain->plane();
+        LAUNCH1D(k_add, n1, plain->p, cur.p);
+    }
+    return result;
+}
+
+void limit_halos(D& o, const D& plain, float halo, float size) {
+    const int w = o.w, h = o.h, r = halo_radius(size);
+    D t(w, h, 1), hi(w, h, 1), lo(w, h, 1);
+    LAUNCH(k_minmax_h, w, h, 1, plain.p, t.p, w, h, r, 1);
+    LAUNCH(k_minmax_v, w, h, 1, t.p, hi.p, w, h, r, 1);
+    LAUNCH(k_minmax_h, w, h, 1, plain.p, t.p, w, h, r, 0);
+    LAUNCH(k_minmax_v, w, h, 1, t.p, lo.p, w, h, r, 0);
+    LAUNCH(k_halo, w, h, 1, o.p, hi.p, lo.p, w, h, halo);
+}
+
 D wavelet_pass(const D& o, const D* pilot, const D& luma, const std::vector<Prof>& profs, const float g[3],
                const D* left) {
     D cur = copy(o), pcur;
@@ -604,7 +805,7 @@ bool denoise_cuda(const Img& ref_h, const std::vector<Neighbour>& nb_in, const P
                 for (const auto& n : nb_in)
                     if (n.offset == sgn * d && n.rgb && n.rgb->w == w && n.rgb->h == h) { nb.push_back(n); break; }
 
-        D fused, neff, sigma, noise;
+        D fused, neff, sigma, noise, obs, seen;  // obs / seen: for detail recovery
         std::vector<uint8_t> valid;
         bool has_noise = false;
         if (nb.empty()) {
@@ -619,7 +820,7 @@ bool denoise_cuda(const Img& ref_h, const std::vector<Neighbour>& nb_in, const P
                 k.off = n.offset;
                 D rgb = upload(*n.rgb);
                 D fl = full_flow(pref, rgb, fs, w, h);
-                k.wj = warp(rgb, fl, &k.inside);
+                k.wj = warp_cubic(rgb, fl, &k.inside);
                 D d2(w, h, 3);
                 LAUNCH(k_diff2, w, h, 3, k.wj.p, ref.p, d2.p, w, h);
                 k.d2 = box(d2, MATCH_BOX);
@@ -672,6 +873,17 @@ bool denoise_cuda(const Img& ref_h, const std::vector<Neighbour>& nb_in, const P
                     accumulate(k);
                 }
             }
+            if (p.detail > 0 && !nearest.empty()) {
+                const int K = 1 + int(nearest.size());
+                obs = D(w, h, K);
+                seen = filled(w, h, K, 1.f);
+                LAUNCH(k_bright, w, h, 1, ref.p, obs.p, w, h);
+                for (int k = 1; k < K; ++k) {
+                    LAUNCH(k_bright, w, h, 1, nearest[k - 1].wj.p, obs.p + obs.plane() * k, w, h);
+                    CK(cudaMemcpyAsync(seen.p + seen.plane() * k, nearest[k - 1].inside.p, seen.plane() * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, S));
+                }
+            }
             nearest.clear();
             fused = D(w, h, 3);
             neff = D(w, h, 1);
@@ -688,10 +900,11 @@ bool denoise_cuda(const Img& ref_h, const std::vector<Neighbour>& nb_in, const P
         // spatial, two passes
         D clean_opp;
         D fused_opp = opp(fused, false);
-        if (p.amount <= 0) {
+        if (p.amount <= 0 && p.sharpen <= 0) {
             clean_opp = std::move(fused_opp);
         } else {
-            const float g[3] = {p.amount, p.amount * p.chroma, p.amount * p.chroma};
+            const float amount = std::max(p.amount, 0.f);
+            const float g[3] = {amount, amount * p.chroma, amount * p.chroma};
             D left;
             if (has_noise) {
                 left = D(w, h, 1);
@@ -717,7 +930,21 @@ bool denoise_cuda(const Img& ref_h, const std::vector<Neighbour>& nb_in, const P
                 }
             }
             D pilot = wavelet_pass(fused_opp, nullptr, luma, profs, g, has_noise ? &left : nullptr);
-            clean_opp = wavelet_pass(fused_opp, &pilot, luma, profs, g, has_noise ? &left : nullptr);
+            if (p.detail <= 0 && p.sharpen <= 0) {
+                clean_opp = wavelet_pass(fused_opp, &pilot, luma, profs, g, has_noise ? &left : nullptr);
+            } else {
+                Look look;
+                look.detail = p.detail;
+                look.sharpen = p.sharpen;
+                look.size = p.sharpen_size;
+                if (has_noise && obs.p) {
+                    look.obs = &obs;
+                    look.seen = &seen;
+                }
+                D plain;
+                clean_opp = wavelet_look(fused_opp, pilot, luma, profs, g, has_noise ? &left : nullptr, look, &plain);
+                if (p.sharpen > 0) limit_halos(clean_opp, plain, p.halo, p.sharpen_size);
+            }
         }
         D clean = opp(clean_opp, true);
         if (p.shadow_lift > 0) {
