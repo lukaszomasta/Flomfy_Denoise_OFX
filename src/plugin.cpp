@@ -2,6 +2,7 @@
 // Hosts: anything with OpenFX temporal clip access (Nuke, Flame, Resolve / Fusion, Natron, JOS ...).
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 
@@ -25,7 +26,51 @@ const char* kInvertMask = "invertMask";
 const char* kMix = "mix";
 const char* kMaskClip = "Mask";
 
-// ---- pixels in and out (float, 16-bit and 8-bit; RGB or RGBA)
+// ---- pixels in and out (float, half, 16-bit and 8-bit; RGB or RGBA)
+
+float half_to_float(uint16_t h) {
+    const uint32_t sign = uint32_t(h & 0x8000) << 16, exp = (h >> 10) & 0x1f, man = h & 0x3ff;
+    uint32_t bits;
+    if (exp == 0) {
+        if (man == 0) {
+            bits = sign;
+        } else {  // subnormal: normalise
+            int e = -1;
+            uint32_t m = man;
+            do { m <<= 1; ++e; } while (!(m & 0x400));
+            bits = sign | uint32_t(127 - 15 - e) << 23 | (m & 0x3ff) << 13;
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | man << 13;
+    } else {
+        bits = sign | (exp + 127 - 15) << 23 | man << 13;
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+uint16_t float_to_half(float f) {  // round to nearest even
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint16_t sign = uint16_t((x >> 16) & 0x8000);
+    const uint32_t ax = x & 0x7fffffffu;
+    if (ax >= 0x7f800000u) return sign | 0x7c00 | (ax > 0x7f800000u ? 0x200 : 0);  // inf / nan
+    if (ax >= 0x477ff000u) return sign | 0x7c00;                                     // overflow
+    if (ax < 0x38800000u) {                                                         // subnormal or 0
+        if (ax < 0x33000000u) return sign;
+        const uint32_t e = ax >> 23, m = (ax & 0x7fffff) | 0x800000;
+        const int shift = 126 - int(e);
+        uint32_t r = m >> shift;
+        const uint32_t rem = m & ((1u << shift) - 1), half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (r & 1))) ++r;
+        return sign | uint16_t(r);
+    }
+    uint32_t r = ((ax - 0x38000000u) >> 13);
+    const uint32_t rem = ax & 0x1fff;
+    if (rem > 0x1000 || (rem == 0x1000 && (r & 1))) ++r;
+    return sign | uint16_t(r);
+}
 
 int components(OFX::PixelComponentEnum c) {
     switch (c) {
@@ -40,6 +85,7 @@ float read_px(const void* row, int i, OFX::BitDepthEnum d) {
     switch (d) {
         case OFX::eBitDepthUByte: return static_cast<const unsigned char*>(row)[i] / 255.f;
         case OFX::eBitDepthUShort: return static_cast<const unsigned short*>(row)[i] / 65535.f;
+        case OFX::eBitDepthHalf: return half_to_float(static_cast<const uint16_t*>(row)[i]);
         default: return static_cast<const float*>(row)[i];
     }
 }
@@ -52,6 +98,7 @@ void write_px(void* row, int i, OFX::BitDepthEnum d, float v) {
         case OFX::eBitDepthUShort:
             static_cast<unsigned short*>(row)[i] = (unsigned short)std::lround(std::clamp(v, 0.f, 1.f) * 65535.f);
             break;
+        case OFX::eBitDepthHalf: static_cast<uint16_t*>(row)[i] = float_to_half(v); break;
         default: static_cast<float*>(row)[i] = v;
     }
 }
@@ -247,6 +294,7 @@ void FlomfyDenoiseFactory::describe(OFX::ImageEffectDescriptor& desc) {
     desc.addSupportedContext(OFX::eContextFilter);
     desc.addSupportedContext(OFX::eContextGeneral);
     desc.addSupportedBitDepth(OFX::eBitDepthFloat);
+    desc.addSupportedBitDepth(OFX::eBitDepthHalf);  // Flame's native 16-bit float
     desc.addSupportedBitDepth(OFX::eBitDepthUShort);
     desc.addSupportedBitDepth(OFX::eBitDepthUByte);
     desc.setSingleInstance(false);
