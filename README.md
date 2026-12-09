@@ -30,6 +30,11 @@ forces the CPU, `FLOMFY_DENOISE_GPU=<n>` picks the GPU.
 
 ## Install
 
+A ready-built bundle is in `dist/FlomfyDenoise.ofx.bundle` (Linux x86-64, Rocky 9, CUDA + CPU), so a
+machine without a compiler (the Flame boxes) only needs the repository. `tools/make_dist.sh` refreshes it
+from `build/`; `dist/FlomfyDenoise.ofx.bundle/BUILT_FROM` names the commit it was built from.
+
+
 Copy `FlomfyDenoise.ofx.bundle` to `/usr/OFX/Plugins` (all hosts), or add its folder to `OFX_PLUGIN_PATH`.
 In Nuke it is `OFXcom.flomfy.FlomfyDenoise_v1`, in the Flomfy menu group.
 
