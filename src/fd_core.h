@@ -3,6 +3,7 @@
 // No dependencies beyond the C++17 standard library.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -41,14 +42,14 @@ inline int depth_bytes(Depth d) { return d == Depth::U8 ? 1 : (d == Depth::Float
 // the bottom of the picture (OpenFX). Nothing is copied: it must stay valid during denoise().
 struct HostImage {
     const void* data = nullptr;
-    long row_bytes = 0;
+    std::ptrdiff_t row_bytes = 0;
     int w = 0, h = 0, nc = 0;
     Depth depth = Depth::Float;
     bool bottom_up = false;
     size_t pixel_bytes() const { return size_t(nc) * depth_bytes(depth); }
     // the stored row s (0: the first in memory)
     const unsigned char* stored_row(int s) const {
-        return static_cast<const unsigned char*>(data) + long(s) * row_bytes;
+        return static_cast<const unsigned char*>(data) + std::ptrdiff_t(s) * row_bytes;
     }
     // the picture's row y, counted from the top
     const unsigned char* row(int y) const { return stored_row(bottom_up ? h - 1 - y : y); }

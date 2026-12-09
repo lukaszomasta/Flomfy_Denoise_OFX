@@ -670,7 +670,7 @@ RawFrame upload_raw(const HostImage& im) {
     const int bpc = depth_bytes(im.depth);
     const int nco = im.nc >= 3 ? 3 : im.nc;  // alpha is not uploaded
     const size_t src_rb = size_t(im.w) * im.pixel_bytes(), rb = size_t(im.w) * nco * bpc;
-    const size_t step = size_t(std::labs(im.row_bytes));
+    const size_t step = size_t(im.row_bytes < 0 ? -im.row_bytes : im.row_bytes);
     // memory order: stored row 0 first when rows go up in memory
     const unsigned char* base = im.row_bytes >= 0 ? im.stored_row(0) : im.stored_row(im.h - 1);
     r.flip = int(im.bottom_up) ^ int(im.row_bytes < 0);
@@ -985,7 +985,7 @@ public:
 
 std::shared_ptr<FrameCache> make_frame_cache() { return std::shared_ptr<FrameCache>(new FrameCache); }
 
-bool cuda_available(std::string* err) {
+bool gpu_available(std::string* err) {
     int n = 0;
     cudaError_t e = cudaGetDeviceCount(&n);
     if (e != cudaSuccess || n == 0) {
@@ -1219,9 +1219,9 @@ static bool denoise_cuda_once(const HostImage& ref_h, const std::vector<Frame>& 
     }
 }
 
-bool denoise_cuda(const HostImage& ref_h, const std::vector<Frame>& nb_in, const Params& p,
-                  const std::function<bool()>& cancelled, Img& out, std::string* err, FrameCache* cache) {
-    if (!cuda_available(err)) return false;
+bool denoise_gpu(const HostImage& ref_h, const std::vector<Frame>& nb_in, const Params& p,
+                 const std::function<bool()>& cancelled, Img& out, std::string* err, FrameCache* cache) {
+    if (!gpu_available(err)) return false;
     const char* dev = std::getenv("FLOMFY_DENOISE_GPU");
     std::lock_guard<std::mutex> lock(gpu_mutex);
     try {

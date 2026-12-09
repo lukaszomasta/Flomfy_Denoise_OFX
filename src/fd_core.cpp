@@ -1189,7 +1189,7 @@ Img denoise(const HostImage& ref, const std::vector<Frame>& neighbours, const Pa
     if (!(force && *force && *force != '0')) {
         Img out;
         std::string err;
-        if (denoise_cuda(ref, neighbours, p, cancelled, out, &err, cache)) {
+        if (denoise_gpu(ref, neighbours, p, cancelled, out, &err, cache)) {
             timing::note("gpu");
             return out;
         }

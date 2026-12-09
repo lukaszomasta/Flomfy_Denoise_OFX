@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
     auto host = [&](int i) {
         fd::HostImage im;
         im.data = frames[i].data();
-        im.row_bytes = long(w) * 3 * 4;
+        im.row_bytes = std::ptrdiff_t(w) * 3 * 4;
         im.w = w; im.h = h; im.nc = 3;
         im.depth = fd::Depth::Float;
         return im;

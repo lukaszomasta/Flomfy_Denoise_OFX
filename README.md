@@ -30,28 +30,66 @@ Frames are only requested inside the source clip's range (hosts that hold the fi
 otherwise hand over copies, which look noise-free), as long as the frame being rendered is inside it: JOS
 reports the project's range, which a plate need not share.
 
-## Build (Linux)
+## Platforms
+
+| | GPU path | Built on | Notes |
+| --- | --- | --- | --- |
+| Linux x86-64 | CUDA | Rocky 9, gcc 11, CUDA 13.0 | the Flame boxes' platform |
+| Windows x64 | CUDA | Visual Studio 2022 Build Tools, CUDA 13.0.1 (`tools/windows`) | C++ runtime linked in |
+| macOS (universal) | CPU now, Metal to come | Apple clang (`docs/MAC.md`) | no CUDA on macOS |
+
+The CUDA runtime is linked in; the GPU needs an NVIDIA driver that supports CUDA 13 (R580 or newer), Turing
+(RTX 20xx) or newer. Without a usable GPU the plugin runs on the CPU (about 6x slower). `FLOMFY_DENOISE_CPU=1`
+forces the CPU, `FLOMFY_DENOISE_GPU=<n>` picks the GPU.
+
+The OpenFX SDK is a submodule in `external/openfx` (AcademySoftwareFoundation/openfx, BSD): clone with
+`--recursive`, or run `git submodule update --init`.
+
+## Build
+
+Linux:
 
     cmake -S . -B build -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
     cmake --build build -j
 
-gives `build/FlomfyDenoise.ofx.bundle`. `-DFD_CUDA=OFF` builds the CPU path only.
-The OpenFX SDK is a submodule in `external/openfx` (AcademySoftwareFoundation/openfx, BSD): clone with `--recursive`, or run `git submodule update --init`.
+Built with gcc 11 (RHEL / Rocky 9: the VFX Reference Platform 2024-2025 compiler). `-DFD_CUDA=OFF` builds the
+CPU path only.
 
-Built with gcc 11 (RHEL / Rocky 9: the VFX Reference Platform 2024-2025 compiler). The CUDA runtime is
-linked statically; the GPU needs an NVIDIA driver that supports CUDA 13 (R580 or newer), Turing (RTX 20xx)
-or newer. Without a usable GPU the plugin runs on the CPU (about 6x slower). `FLOMFY_DENOISE_CPU=1`
-forces the CPU, `FLOMFY_DENOISE_GPU=<n>` picks the GPU.
+Windows: `tools/windows/setup_toolchain.ps1` (once, as administrator) installs the compilers;
+`tools/windows/build.ps1` builds (from a Visual Studio x64 prompt the Linux commands work too, with
+`-G Ninja`).
+
+macOS: `cmake -S . -B build && cmake --build build -j` (see `docs/MAC.md`).
+
+Each gives `build/FlomfyDenoise.ofx.bundle` with its platform's folder. Check a build with
+`python3 tools/check_ref.py --exe <fd_cli>` (`--cpu` for the CPU path): it compares the test driver's output on
+the clips in `tests/data` with references made on Linux. The clips are synthetic (no real footage): made in
+Nuke by `tests/synth/make_plate.py` (procedural texture, motion, Grain2 grain) and `tests/synth/to_raw.py`.
 
 ## Install
 
-A ready-built bundle is in `dist/FlomfyDenoise.ofx.bundle` (Linux x86-64, Rocky 9, CUDA + CPU), so a
-machine without a compiler (the Flame boxes) only needs the repository. `tools/make_dist.sh` refreshes it
-from `build/`; `dist/FlomfyDenoise.ofx.bundle/BUILT_FROM` names the commit it was built from.
+Download the zip from the repository's **Releases** page and check it against the release's `SHA256SUMS.txt`
+(see the release notes and `SECURITY.md`). It holds `FlomfyDenoise.ofx.bundle` with every platform side by side
+(`Contents/Linux-x86-64`, `Contents/Win64`, `Contents/MacOS`); each host loads its own. `BUILT_FROM` names the
+commit it was built from. Releases are built by GitHub Actions from a version tag (`.github/workflows/release.yml`).
 
+Copy the whole `FlomfyDenoise.ofx.bundle` folder to the OpenFX folder (or add its folder to `OFX_PLUGIN_PATH`):
 
-Copy `FlomfyDenoise.ofx.bundle` to `/usr/OFX/Plugins` (all hosts), or add its folder to `OFX_PLUGIN_PATH`.
-In Nuke it is `OFXcom.flomfy.FlomfyDenoise_v1`, in the Flomfy menu group.
+- Linux: `/usr/OFX/Plugins`
+- Windows: `C:\Program Files\Common Files\OFX\Plugins` (needs administrator; else `OFX_PLUGIN_PATH`, which
+  Nuke reads)
+- macOS: `/Library/OFX/Plugins`; the download is quarantined: `sudo xattr -dr com.apple.quarantine <bundle>`
+
+In Nuke it is `OFXcom.flomfy.FlomfyDenoise_v1`, in the Flomfy menu group. The licence (MIT) and third-party
+notices are in `Contents/Resources`.
+
+### Making a release
+
+    git tag v1.1.0 && git push origin v1.1.0
+
+builds all three platforms, checks them, and makes a **draft** release with the zip and its checksum; test it,
+then publish it on GitHub. A local bundle from your own builds: `tools/make_dist.sh` (Linux, macOS) and
+`tools/make_dist.ps1` (Windows) put their platform into `dist/` (not in git).
 
 ## Speed (RTX 4060, 3840 x 1816, frames 7, detail 1, sharpen 0.5)
 
@@ -76,3 +114,8 @@ a little above an untimed render.
 
 (in.raw: int32 n, h, w, then n*h*w*3 float32 frames; `FD_CLI_REPEAT=n` denoises n times in one process). See tools/parity.py (run from a scratch folder holding clip.raw) for the comparison with the
 Python node.
+
+## Licence
+
+MIT (`LICENSE`, also `licenses/LICENSE.txt`): free to use, change and share, commercially too, with the notice
+kept. Third-party code: `licenses/THIRD_PARTY_NOTICES.txt` (OpenFX: BSD-3-Clause; NVIDIA CUDA runtime).

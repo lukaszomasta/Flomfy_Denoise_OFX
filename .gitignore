@@ -1,3 +1,6 @@
 build/
 scratch/
 *.raw
+build-win/
+!tests/data/*.raw
+dist/

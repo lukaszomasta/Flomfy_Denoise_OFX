@@ -1,0 +1,171 @@
+# Builds the plugin for Linux, Windows and macOS from the same commit, checks each build against the references
+# in tests/data (CPU path: the runners have no GPU), and on a version tag (v1.2.3) makes a draft release: one zip
+# holding the bundle for every platform, its SHA-256 checksum and (public repositories) a build attestation.
+# The draft is published by hand after testing. Run by hand (Actions > release > Run workflow) to build without
+# releasing. Third-party actions are pinned to commits.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container: rockylinux:9   # gcc 11: the VFX Reference Platform compiler, as the Flame boxes
+    steps:
+      - name: Tools
+        run: |
+          dnf install -y -q git gcc-c++ cmake make python3 python3-numpy binutils 'dnf-command(config-manager)'
+          dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64/cuda-rhel9.repo
+          dnf install -y -q cuda-nvcc-13-0-13.0.88 cuda-cudart-devel-13-0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: recursive
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc
+          cmake --build build -j "$(nproc)"
+      - name: Check
+        run: python3 tools/check_ref.py --exe build/fd_cli --cpu
+      - name: Package
+        run: |
+          mkdir -p out/Linux-x86-64
+          strip --strip-unneeded -o out/Linux-x86-64/FlomfyDenoise.ofx build/FlomfyDenoise.ofx.bundle/Contents/Linux-x86-64/FlomfyDenoise.ofx
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: linux
+          path: out
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: recursive
+      - name: CUDA
+        shell: pwsh
+        run: tools/windows/setup_toolchain.ps1 -SkipVS -SkipPython
+      - name: Build
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $nvcc = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\nvcc.exe'
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" && cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=`"$nvcc`" && cmake --build build -j"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check
+        shell: pwsh
+        run: |
+          python -m pip install --quiet numpy
+          python tools/check_ref.py --exe build/fd_cli.exe --cpu
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out/Win64 | Out-Null
+          Copy-Item build/FlomfyDenoise.ofx.bundle/Contents/Win64/FlomfyDenoise.ofx out/Win64/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: windows
+          path: out
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-14   # Apple silicon; the build is universal (arm64 + x86_64)
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: recursive
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j "$(sysctl -n hw.ncpu)"
+          lipo -info build/FlomfyDenoise.ofx.bundle/Contents/MacOS/FlomfyDenoise.ofx
+      - name: Check
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet numpy
+          .venv/bin/python tools/check_ref.py --exe build/fd_cli --cpu
+      - name: Package
+        run: |
+          mkdir -p out/MacOS
+          strip -x -o out/MacOS/FlomfyDenoise.ofx build/FlomfyDenoise.ofx.bundle/Contents/MacOS/FlomfyDenoise.ofx
+          codesign --force --sign - out/MacOS/FlomfyDenoise.ofx   # ad hoc: Apple silicon loads only signed code
+          cp build/FlomfyDenoise.ofx.bundle/Contents/Info.plist out/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: macos
+          path: out
+          if-no-files-found: error
+
+  release:
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write        # the draft release
+      id-token: write        # build attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          path: artifacts
+      - name: Bundle
+        run: |
+          name="FlomfyDenoise-${GITHUB_REF_NAME}"
+          b="pkg/FlomfyDenoise.ofx.bundle"
+          mkdir -p "$b/Contents/Resources"
+          cp -R artifacts/linux/Linux-x86-64 artifacts/windows/Win64 artifacts/macos/MacOS "$b/Contents/"
+          cp artifacts/macos/Info.plist "$b/Contents/"
+          chmod 755 "$b/Contents/"*/FlomfyDenoise.ofx
+          cp licenses/LICENSE.txt licenses/THIRD_PARTY_NOTICES.txt "$b/Contents/Resources/"
+          printf '%s %s\n' Linux-x86-64 "$GITHUB_SHA" MacOS "$GITHUB_SHA" Win64 "$GITHUB_SHA" > "$b/BUILT_FROM"
+          (cd pkg && zip -r -X -q "../$name.zip" FlomfyDenoise.ofx.bundle)
+          sha256sum "$name.zip" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          echo "NAME=$name" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: bundle
+          path: |
+            ${{ env.NAME }}.zip
+            SHA256SUMS.txt
+      - name: Attest
+        if: startsWith(github.ref, 'refs/tags/v') && !github.event.repository.private
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: ${{ env.NAME }}.zip
+      - name: Draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(cut -d' ' -f1 SHA256SUMS.txt)
+          cat > notes.md <<EOF
+          Flomfy Denoise ${GITHUB_REF_NAME}: OpenFX plugin for Linux (CUDA), Windows (CUDA) and macOS (CPU).
+          Built by GitHub Actions from commit ${GITHUB_SHA}.
+
+          Install: unzip, copy \`FlomfyDenoise.ofx.bundle\` to the OpenFX folder (see the README).
+
+          Check the download: SHA-256 \`${sha}\`
+          - Linux: \`sha256sum -c SHA256SUMS.txt\`
+          - macOS: \`shasum -a 256 -c SHA256SUMS.txt\`
+          - Windows (PowerShell): \`Get-FileHash ${NAME}.zip\`
+          EOF
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY" -q .private)" = false ]; then
+            echo "- Provenance: \`gh attestation verify ${NAME}.zip -R ${GITHUB_REPOSITORY}\`" >> notes.md
+          fi
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Flomfy Denoise $GITHUB_REF_NAME" \
+            --notes-file notes.md "$NAME.zip" SHA256SUMS.txt

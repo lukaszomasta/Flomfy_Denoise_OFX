@@ -114,7 +114,7 @@ fd::HostImage host_image(const OFX::Image& img) {
     fd::HostImage h;
     const OfxRectI b = img.getBounds();
     h.data = img.getPixelData();
-    h.row_bytes = long(img.getRowBytes());
+    h.row_bytes = std::ptrdiff_t(img.getRowBytes());
     h.w = b.x2 - b.x1;
     h.h = b.y2 - b.y1;
     h.nc = components(img.getPixelComponents());
