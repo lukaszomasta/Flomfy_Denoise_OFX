@@ -34,16 +34,18 @@ struct Params {
     float halo = 0.1f;           // how far sharpened edges may pass their neighbourhood's range
 };
 
-enum class Depth { U8, U16, Half, Float };
+// U15: After Effects' 16 bits a channel, 0..32768 (the others: 0..255, 0..65535, half and float as they are)
+enum class Depth { U8, U16, Half, Float, U15 };
 inline int depth_bytes(Depth d) { return d == Depth::U8 ? 1 : (d == Depth::Float ? 4 : 2); }
 
-// A picture as the caller holds it: interleaved pixels, `nc` values each (1 grey, 3 RGB, 4 RGBA: the first
-// three are taken), rows `row_bytes` apart in memory starting at `data`. bottom_up: the first stored row is
+// A picture as the caller holds it: interleaved pixels, `nc` values each (1 grey, 3 RGB, 4 RGBA: the three
+// from `red` on are taken; After Effects' ARGB: nc 4, red 1), rows `row_bytes` apart in memory starting at `data`. bottom_up: the first stored row is
 // the bottom of the picture (OpenFX). Nothing is copied: it must stay valid during denoise().
 struct HostImage {
     const void* data = nullptr;
     std::ptrdiff_t row_bytes = 0;
     int w = 0, h = 0, nc = 0;
+    int red = 0;  // where red is in a pixel (nc >= red + 3)
     Depth depth = Depth::Float;
     bool bottom_up = false;
     size_t pixel_bytes() const { return size_t(nc) * depth_bytes(depth); }

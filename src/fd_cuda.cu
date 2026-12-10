@@ -617,18 +617,19 @@ D warp_cubic(const D& img, const D& flow, D* inside) {
 // ------------------------------------------------------------------ frames in, statistics out
 
 // Host picture (rows in memory order, `pitch` apart) to RGB planes, top row first. depth: Depth's order.
-__global__ void k_unpack(const unsigned char* raw, size_t pitch, int depth, int nc, int flip, float* out,
+__global__ void k_unpack(const unsigned char* raw, size_t pitch, int depth, int nc, int red, int flip, float* out,
                          int w, int h) {
     XY;
     const unsigned char* row = raw + size_t(flip ? h - 1 - y : y) * pitch;
     const size_t pl = size_t(w) * h;
     for (int k = 0; k < 3; ++k) {
-        const size_t e = size_t(x) * nc + (nc >= 3 ? k : 0);
+        const size_t e = size_t(x) * nc + (nc >= 3 ? k + red : 0);
         float v;
         switch (depth) {
             case 0: v = row[e] / 255.f; break;
             case 1: v = reinterpret_cast<const unsigned short*>(row)[e] / 65535.f; break;
             case 2: v = __half2float(__ushort_as_half(reinterpret_cast<const unsigned short*>(row)[e])); break;
+            case 4: v = reinterpret_cast<const unsigned short*>(row)[e] / 32768.f; break;
             default: v = reinterpret_cast<const float*>(row)[e];
         }
         if (!isfinite(v)) v = 0.f;  // as finite_or (fd_core.cpp)
@@ -649,13 +650,13 @@ int stage_next = 0;
 struct RawFrame {
     DB bytes;
     size_t pitch = 0;
-    int w = 0, h = 0, nc = 0, depth = 0, flip = 0;
+    int w = 0, h = 0, nc = 0, red = 0, depth = 0, flip = 0;
 };
 
-// the first three of nc values of each pixel (RGBA to RGB)
+// three of nc values of each pixel, from `red` on (RGBA / ARGB to RGB)
 template <class T>
-void copy_rgb(const unsigned char* src, unsigned char* dst, int w, int nc) {
-    const T* s = reinterpret_cast<const T*>(src);
+void copy_rgb(const unsigned char* src, unsigned char* dst, int w, int nc, int red) {
+    const T* s = reinterpret_cast<const T*>(src) + red;
     T* d = reinterpret_cast<T*>(dst);
     for (int x = 0; x < w; ++x) {
         d[3 * x] = s[size_t(x) * nc];
@@ -699,15 +700,16 @@ RawFrame upload_raw(const HostImage& im) {
                 const unsigned char* src = base + size_t(m) * step;
                 unsigned char* dst = st.host + size_t(m) * rb;
                 if (nco == im.nc) std::memcpy(dst, src, rb);
-                else if (bpc == 1) copy_rgb<uint8_t>(src, dst, im.w, im.nc);
-                else if (bpc == 2) copy_rgb<uint16_t>(src, dst, im.w, im.nc);
-                else copy_rgb<uint32_t>(src, dst, im.w, im.nc);
+                else if (bpc == 1) copy_rgb<uint8_t>(src, dst, im.w, im.nc, im.red);
+                else if (bpc == 2) copy_rgb<uint16_t>(src, dst, im.w, im.nc, im.red);
+                else copy_rgb<uint32_t>(src, dst, im.w, im.nc, im.red);
             }
         });
         CK(cudaMemcpyAsync(r.bytes.p, st.host, total, cudaMemcpyHostToDevice, S));
         CK(cudaEventRecord(st.ev, S));
     } else {  // rows as they are, alpha too
         r.nc = im.nc;
+        r.red = im.red;
         r.pitch = src_rb;
         r.bytes = DB(src_rb * im.h);
         CK(cudaMemcpy2DAsync(r.bytes.p, src_rb, base, step, src_rb, im.h, cudaMemcpyHostToDevice, S));
@@ -718,7 +720,7 @@ RawFrame upload_raw(const HostImage& im) {
 
 D unpack(const RawFrame& r) {
     D out(r.w, r.h, 3);
-    LAUNCH(k_unpack, r.w, r.h, 1, static_cast<const unsigned char*>(r.bytes.p), r.pitch, r.depth, r.nc, r.flip,
+    LAUNCH(k_unpack, r.w, r.h, 1, static_cast<const unsigned char*>(r.bytes.p), r.pitch, r.depth, r.nc, r.red, r.flip,
            out.p, r.w, r.h);
     return out;
 }

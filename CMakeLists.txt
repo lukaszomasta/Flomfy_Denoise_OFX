@@ -104,3 +104,9 @@ endif()
 
 # notices for the third-party code inside the bundle
 file(COPY ${CMAKE_SOURCE_DIR}/licenses/LICENSE.txt ${CMAKE_SOURCE_DIR}/licenses/THIRD_PARTY_NOTICES.txt DESTINATION ${FD_BUNDLE}/Contents/Resources)
+
+# After Effects / Premiere Pro plugin: -DAE_SDK=<AfterEffectsSDK/Examples> (Windows, macOS)
+set(AE_SDK "" CACHE PATH "After Effects SDK: its Examples folder (empty: no After Effects plugin)")
+if(AE_SDK)
+  include(cmake/ae.cmake)
+endif()

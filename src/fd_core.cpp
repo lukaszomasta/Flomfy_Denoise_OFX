@@ -1131,7 +1131,7 @@ void unpack_rows(const HostImage& im, Img& out, Cv cv) {
             const size_t o = size_t(y) * im.w;
             for (int k = 0; k < 3; ++k) {
                 float* d = out.ch(k) + o;
-                const int ck = nc >= 3 ? k : 0;
+                const int ck = nc >= 3 ? k + im.red : 0;
                 for (int x = 0; x < im.w; ++x) d[x] = cv(row[size_t(x) * nc + ck]);
             }
         }
@@ -1146,6 +1146,7 @@ Img to_img(const HostImage& im) {
         case Depth::U16: unpack_rows<uint16_t>(im, out, [](uint16_t v) { return to_float(v); }); break;
         case Depth::Half: unpack_rows<uint16_t>(im, out, [](uint16_t v) { return finite_or(half_bits_to_float(v)); }); break;
         case Depth::Float: unpack_rows<float>(im, out, [](float v) { return finite_or(v); }); break;
+        case Depth::U15: unpack_rows<uint16_t>(im, out, [](uint16_t v) { return v / 32768.f; }); break;
     }
     return out;
 }
@@ -1177,7 +1178,7 @@ uint64_t content_hash(const HostImage& im) {
             rows[y] = mix(a[0] ^ mix(a[1] ^ mix(a[2] ^ mix(a[3] ^ t))));
         }
     });
-    uint64_t hsh = mix(uint64_t(im.w) * P1 ^ uint64_t(im.h) * P2 ^ uint64_t(im.nc) << 8 ^ uint64_t(im.depth));
+    uint64_t hsh = mix(uint64_t(im.w) * P1 ^ uint64_t(im.h) * P2 ^ uint64_t(im.nc) << 8 ^ uint64_t(im.red) << 16 ^ uint64_t(im.depth));
     for (size_t y = 0; y < rows.size(); ++y) hsh += mix(rows[y] ^ (y * P1));
     return mix(hsh);
 }

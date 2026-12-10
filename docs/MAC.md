@@ -65,6 +65,19 @@ The bundle in `dist/` holds every platform side by side (`Contents/Linux-x86-64`
 `Contents/MacOS`); the script changes only the Mac's part. Commit `dist/` together with the commit it was built
 from (BUILT_FROM names it).
 
+## 1b. After Effects plugin
+
+The After Effects SDK for macOS is a separate download (Adobe Developer Console, Adobe ID); unzip it outside the
+repository and add `-DAE_SDK=<AfterEffectsSDK/Examples>` to the cmake line. It builds
+`build/ae/FlomfyDenoise.plugin` (the PiPL resource is compiled with `xcrun Rez`, see `cmake/ae.cmake`; not yet
+tried on a Mac, so that step may need fixing) and `build/ae_host_test`. Check:
+
+    python3 tools/check_ref.py --ae build/ae/FlomfyDenoise.plugin/Contents/MacOS/FlomfyDenoise \
+        --host build/ae_host_test --bpc 32 --cpu
+
+Install: copy the `.plugin` to `/Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore`, sign it ad hoc
+(`codesign --force --deep --sign - <plugin>`), clear quarantine as for the OpenFX bundle.
+
 ## 2. Metal GPU path
 
 ### What exists

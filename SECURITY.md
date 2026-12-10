@@ -3,9 +3,8 @@
 ## Getting the plugin
 
 Download releases only from this repository's **Releases** page. Each release has a `SHA256SUMS.txt`; check the
-zip against it before installing (see the release notes). Releases are built by GitHub Actions from a tagged
-commit (`.github/workflows/release.yml`), not on a personal machine; on public releases
-`gh attestation verify <zip> -R lukaszomasta/Flomfy_Denoise_OFX` shows which commit and workflow built it.
+zip against it before installing (see the release notes). Each release is built from the tagged commit, every
+platform checked against the reference outputs in `tests/data`, and cannot be changed once published.
 
 The binaries are not code-signed (Windows) or notarized (macOS). macOS marks a downloaded bundle as quarantined:
 after checking the checksum, clear it with `sudo xattr -dr com.apple.quarantine FlomfyDenoise.ofx.bundle`.

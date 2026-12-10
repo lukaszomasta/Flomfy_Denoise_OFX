@@ -71,7 +71,7 @@ Nuke by `tests/synth/make_plate.py` (procedural texture, motion, Grain2 grain) a
 Download the zip from the repository's **Releases** page and check it against the release's `SHA256SUMS.txt`
 (see the release notes and `SECURITY.md`). It holds `FlomfyDenoise.ofx.bundle` with every platform side by side
 (`Contents/Linux-x86-64`, `Contents/Win64`, `Contents/MacOS`); each host loads its own. `BUILT_FROM` names the
-commit it was built from. Releases are built by GitHub Actions from a version tag (`.github/workflows/release.yml`).
+commit it was built from.
 
 Copy the whole `FlomfyDenoise.ofx.bundle` folder to the OpenFX folder (or add its folder to `OFX_PLUGIN_PATH`):
 
@@ -85,11 +85,30 @@ notices are in `Contents/Resources`.
 
 ### Making a release
 
-    git tag v1.1.0 && git push origin v1.1.0
-
-builds all three platforms, checks them, and makes a **draft** release with the zip and its checksum; test it,
-then publish it on GitHub. A local bundle from your own builds: `tools/make_dist.sh` (Linux, macOS) and
+Releases are built on the maintainer's machines (Linux here, Windows in a VM, macOS on a Mac), each build
+checked with `tools/check_ref.py`, then the zip and `SHA256SUMS.txt` are uploaded as a **draft** release
+(`gh release create v1.1.0 --draft ...`); test it, then publish it on GitHub. Published releases cannot be
+changed (immutable releases). A local bundle from your own builds: `tools/make_dist.sh` (Linux, macOS) and
 `tools/make_dist.ps1` (Windows) put their platform into `dist/` (not in git).
+
+## After Effects / Premiere Pro
+
+A separate plugin with the same denoise and settings (`src/ae`), for After Effects (which has no OpenFX) and
+Premiere Pro. 8, 16 and 32 bits a channel; multi-frame rendering. `Mask layer`: the result is mixed in by
+that layer's luminance (`Invert mask` flips it). `Keep frames on GPU` is one cache shared by all instances.
+
+Build: Adobe's After Effects SDK (free, from the Adobe Developer Console; not in this repository), then
+`-DAE_SDK=<AfterEffectsSDK/Examples>` on the cmake line (Windows: `tools/windows/build.ps1 -AeSdk <path>`).
+Gives `build/ae/FlomfyDenoise.aex` (Windows) or `build/ae/FlomfyDenoise.plugin` (macOS).
+
+Install (needs administrator; After Effects and Premiere both read this folder):
+
+- Windows: `C:\Program Files\Adobe\Common\Plug-ins\7.0\MediaCore`
+- macOS: `/Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore`
+
+It is under Effect > Flomfy > Flomfy Denoise. Check a build without After Effects:
+`python3 tools/check_ref.py --ae <plugin> --host build/ae_host_test --bpc 32` (a stand-in host that runs the
+plugin the way After Effects does).
 
 ## Speed (RTX 4060, 3840 x 1816, frames 7, detail 1, sharpen 0.5)
 
