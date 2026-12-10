@@ -4,3 +4,6 @@ scratch/
 build-win/
 !tests/data/*.raw
 dist/
+release/
+build-release/
+build-release.log

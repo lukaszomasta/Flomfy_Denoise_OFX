@@ -1,0 +1,34 @@
+Flomfy Denoise: installing
+==========================
+
+Check the zip first: its SHA-256 must match SHA256SUMS.txt on the release page.
+  Linux:   sha256sum -c SHA256SUMS.txt
+  Windows: Get-FileHash <zip>   (PowerShell; compare with SHA256SUMS.txt)
+
+OpenFX plugin (Nuke, Flame, DaVinci Resolve / Fusion, ...)
+----------------------------------------------------------
+Copy the whole FlomfyDenoise.ofx.bundle folder (Linux and Windows are both inside; each host loads its own):
+
+  Linux:    /usr/OFX/Plugins
+  Windows:  C:\Program Files\Common Files\OFX\Plugins   (needs administrator)
+
+Without administrator rights: put the bundle in any folder and point the OFX_PLUGIN_PATH environment
+variable at that folder (Nuke reads it; Resolve only reads the folder above).
+Restart the host. Nuke: OFXcom.flomfy.FlomfyDenoise_v1, in the Flomfy menu.
+
+After Effects / Premiere Pro plugin (Windows)
+---------------------------------------------
+Copy FlomfyDenoise.aex to
+
+  C:\Program Files\Adobe\Common\Plug-ins\7.0\MediaCore   (needs administrator)
+
+Restart After Effects: Effect > Flomfy > Flomfy Denoise.
+
+GPU
+---
+An NVIDIA GPU (RTX 20xx / Turing or newer) with a driver for CUDA 13 (R580 or newer) is used when there is
+one; otherwise the plugin runs on the CPU (several times slower). Nothing else needs installing.
+
+The plugin opens no network connections and writes no files.
+Licence: MIT (LICENSE.txt). Third-party notices: THIRD_PARTY_NOTICES.txt.
+Source and issues: https://github.com/lukaszomasta/Flomfy_Denoise_OFX
