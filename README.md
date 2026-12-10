@@ -86,9 +86,10 @@ notices are in `Contents/Resources`.
 ### Making a release
 
 Releases are built on the maintainer's machines (Linux here, Windows in a VM, macOS on a Mac), each build
-checked with `tools/check_ref.py`, then the zip and `SHA256SUMS.txt` are uploaded as a **draft** release
-(`gh release create v1.1.0 --draft ...`); test it, then publish it on GitHub. Published releases cannot be
-changed (immutable releases). A local bundle from your own builds: `tools/make_dist.sh` (Linux, macOS) and
+checked with `tools/check_ref.py`. `tools/release.sh v1.1.0` builds, checks and packages into
+`release/v1.1.0/`; `tools/release.sh v1.1.0 --upload` then uploads those packages, unchanged, as a **draft**
+release described by `docs/releases/v1.1.0.md` (run again, it only updates the description). Test the
+draft, then publish it on GitHub. Published releases cannot be changed (immutable releases). A local bundle from your own builds: `tools/make_dist.sh` (Linux, macOS) and
 `tools/make_dist.ps1` (Windows) put their platform into `dist/` (not in git).
 
 ## After Effects / Premiere Pro

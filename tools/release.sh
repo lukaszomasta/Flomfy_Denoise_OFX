@@ -3,26 +3,80 @@
 # Windows. Linux is built here, Windows in the Windows VM over SSH (tools/windows, ~/VMs/flomfy-win).
 #
 #   tools/release.sh v1.0.0            build + check everything, write release/v1.0.0/ (zips, SHA256SUMS.txt)
-#   tools/release.sh v1.0.0 --upload   then tag the commit, push the tag and make a DRAFT GitHub release
+#   tools/release.sh v1.0.0 --upload   upload what release/v1.0.0/ holds as a DRAFT GitHub release; builds nothing
 #
-# Needs a clean, committed tree (the packages say which commit they are). Every build is checked against
-# tests/data before it is packaged (the VM has no GPU: Windows is checked on the CPU path).
+# Building needs a clean, committed tree (the packages say which commit they are). Every build is checked
+# against tests/data before it is packaged (the VM has no GPU: Windows is checked on the CPU path).
+# Uploading checks the packages against SHA256SUMS.txt, tags the commit they were built from (it must be
+# pushed), and uses docs/releases/<tag>.md as the description, with the checksums added below it. If the
+# draft is there already, only its description is updated (its files are left as they are).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 TAG=${1:?usage: tools/release.sh vX.Y.Z [--upload]}
 UPLOAD=${2:-}
 [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag must look like v1.2.3"; exit 1; }
+OUT=release/$TAG
+step() { printf '\n== %s\n' "$*"; }
+
+if [ "$UPLOAD" = --upload ]; then
+  NOTES=docs/releases/$TAG.md
+  [ -f "$NOTES" ] || { echo "write the release description first: $NOTES"; exit 1; }
+  [ -f "$OUT/SHA256SUMS.txt" ] || { echo "no packages in $OUT: run tools/release.sh $TAG first"; exit 1; }
+  step "Check the packages"
+  (cd "$OUT" && sha256sum -c SHA256SUMS.txt)
+  REV=$(unzip -p "$OUT/FlomfyDenoise-$TAG-AfterEffects-Windows.zip" BUILT_FROM | awk '{print $2}')
+  for z in "$OUT"/*.zip; do  # every platform in every zip: the same commit
+    if unzip -p "$z" '*BUILT_FROM' | awk -v r="$REV" '$2 != r {bad=1} END {exit !bad}'; then
+      echo "$z was not built from $REV"; exit 1
+    fi
+  done
+  echo "built from $REV"
+  git fetch -q origin
+  [ -n "$(git branch -r --contains "$REV" 2>/dev/null)" ] || { echo "push $REV first"; exit 1; }
+  BODY=$(mktemp)
+  trap 'rm -f "$BODY"' EXIT
+  {
+    cat "$NOTES"
+    echo
+    echo "---"
+    echo
+    echo "Built from $REV. Check a download against SHA256SUMS.txt:"
+    echo '`sha256sum -c SHA256SUMS.txt` (Linux), `Get-FileHash <zip>` (Windows PowerShell).'
+    echo
+    echo '```'
+    cat "$OUT/SHA256SUMS.txt"
+    echo '```'
+  } > "$BODY"
+  if gh release view "$TAG" > /dev/null 2>&1; then
+    step "Update the description of release $TAG"
+    gh release edit "$TAG" --notes-file "$BODY" > /dev/null
+    echo "Description updated (files unchanged)."
+    exit 0
+  fi
+  step "Tag and upload (draft)"
+  if git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then
+    [ "$(git rev-parse "$TAG^{commit}")" = "$REV" ] || { echo "tag $TAG is not on $REV"; exit 1; }
+  else
+    git tag -a "$TAG" -m "Flomfy Denoise $TAG" "$REV"
+  fi
+  git push -q origin "$TAG"
+  gh release create "$TAG" --draft --verify-tag --title "Flomfy Denoise $TAG" --notes-file "$BODY" \
+    "$OUT"/*.zip "$OUT/SHA256SUMS.txt"
+  echo "Draft release made: check it, then publish it on GitHub."
+  exit 0
+fi
+
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then echo "commit your changes first"; exit 1; fi
+if gh release view "$TAG" > /dev/null 2>&1; then  # its packages are uploaded: a rebuild would not match them
+  echo "release $TAG is on GitHub already: build a new version (or delete that draft first)"; exit 1
+fi
 REV=$(git rev-parse HEAD)
 NVCC=${NVCC:-/usr/local/cuda/bin/nvcc}
 VM=${VM:-$HOME/VMs/flomfy-win}
 WIN="ssh -q -o BatchMode=yes -o UserKnownHostsFile=$VM/ssh/known_hosts -i $VM/ssh/id_ed25519 -p 2222 flomfy@127.0.0.1"
-OUT=release/$TAG
 B=build-release
 rm -rf "$OUT" "$B" build-win
 mkdir -p "$OUT"
-step() { printf '\n== %s\n' "$*"; }
-
 step "Linux: build"
 cmake -S . -B $B -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="$NVCC" > $B.log
 cmake --build $B -j "$(nproc)" >> $B.log
@@ -59,27 +113,4 @@ printf 'Win64 %s\n' "$REV" > "$STAGE/ae/BUILT_FROM"
 (cd "$STAGE/ae" && zip -r -X -q "$OLDPWD/$OUT/$NAME-AfterEffects-Windows.zip" .)
 (cd "$OUT" && sha256sum ./*.zip | sed 's| \./| |' > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
-if [ "$UPLOAD" != --upload ]; then
-  printf '\nPackages in %s. Upload as a draft release: tools/release.sh %s --upload\n' "$OUT" "$TAG"
-  exit 0
-fi
-
-step "Upload (draft)"
-git tag -a "$TAG" -m "Flomfy Denoise $TAG" "$REV"
-git push -q origin "$TAG"
-{
-  echo "Flomfy Denoise $TAG, built from $REV."
-  echo
-  echo "- **OpenFX** (Nuke, Flame, Resolve / Fusion, ...): Linux x86-64 and Windows x64, CUDA GPU or CPU."
-  echo "- **After Effects / Premiere Pro**: Windows x64."
-  echo
-  echo "Install: see INSTALL.txt in the zip. Check the download against SHA256SUMS.txt:"
-  echo '`sha256sum -c SHA256SUMS.txt` (Linux), `Get-FileHash <zip>` (Windows PowerShell).'
-  echo
-  echo '```'
-  cat "$OUT/SHA256SUMS.txt"
-  echo '```'
-} > "$STAGE/notes.md"
-gh release create "$TAG" --draft --verify-tag --title "Flomfy Denoise $TAG" --notes-file "$STAGE/notes.md" \
-  "$OUT"/*.zip "$OUT/SHA256SUMS.txt"
-echo "Draft release made: test it, then publish it on GitHub."
+printf '\nPackages in %s. Upload as a draft release: tools/release.sh %s --upload\n' "$OUT" "$TAG"
