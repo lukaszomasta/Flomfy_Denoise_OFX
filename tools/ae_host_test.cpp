@@ -122,6 +122,10 @@ PF_Err no_abort(PF_ProgPtr) { return PF_Err_NONE; }
 PF_Err checkout_layer(PF_ProgPtr, PF_ParamIndex index, A_long id, const PF_RenderRequest*, A_long time,
                       A_long step, A_u_long, PF_CheckoutResult* r) {
     std::memset(r, 0, sizeof *r);
+    if (H.checkouts.count(id)) {  // After Effects: "checkout id is not unique"
+        std::fprintf(stderr, "checkout id %d is not unique\n", int(id));
+        return PF_Err_BAD_CALLBACK_PARAM;
+    }
     const A_long f = time / step;
     const bool there = index == 0 && f >= 0 && f < H.n;  // the mask layer: <none>
     H.checkouts[id] = there ? f : -1;

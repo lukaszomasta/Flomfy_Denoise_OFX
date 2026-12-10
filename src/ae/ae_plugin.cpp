@@ -56,7 +56,9 @@ enum {
 };
 
 constexpr int MAX_REACH = 15;
-// checkout ids: the input at offset d is IN_ID + d; the mask MASK_ID
+// checkout ids, unique within one PreRender as After Effects requires: the input at offset d is IN_ID + d,
+// the mask MASK_ID, and PROBE_ID the first look at the input that finds its full extent
+constexpr int PROBE_ID = 10;
 constexpr int IN_ID = 100;
 constexpr int MASK_ID = 1000;
 
@@ -209,8 +211,9 @@ PF_Err PreRender(PF_InData* in_data, PF_OutData* out_data, PF_PreRenderExtra* ex
     req.preserve_rgb_of_zero_alpha = TRUE;
     req.channel_mask = PF_ChannelMask_ARGB;
     PF_CheckoutResult cur;
-    if ((err = extra->cb->checkout_layer(in_data->effect_ref, P_INPUT, IN_ID, &req, in_data->current_time,
-                                         in_data->time_step, in_data->time_scale, &cur)))
+    // passing through needs only the requested area; denoising first probes for the layer's full extent
+    if ((err = extra->cb->checkout_layer(in_data->effect_ref, P_INPUT, info->pass ? IN_ID : PROBE_ID, &req,
+                                         in_data->current_time, in_data->time_step, in_data->time_scale, &cur)))
         return err;
     if (!info->pass) {
         req.rect = cur.max_result_rect;
