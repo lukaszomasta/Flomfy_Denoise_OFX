@@ -132,8 +132,8 @@ a little above an untimed render.
 
     build/fd_cli in.raw out.raw <ref> <frames> <amount> <chroma> <tolerance> <shadow_lift> [threads [detail sharpen size halo]]
 
-(in.raw: int32 n, h, w, then n*h*w*3 float32 frames; `FD_CLI_REPEAT=n` denoises n times in one process). See tools/parity.py (run from a scratch folder holding clip.raw) for the comparison with the
-Python node.
+(in.raw: int32 n, h, w, then n*h*w*3 float32 frames; `FD_CLI_REPEAT=n` denoises n times in one process). The comparison with the Python node: `python tools/parity.py <Flomfy_Compositing_Pack> "<plate.*.exr>"`
+(run from a scratch folder: it writes clip.raw and out.raw there; `--help` for the options).
 
 ## Licence
 
