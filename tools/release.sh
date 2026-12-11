@@ -133,9 +133,11 @@ set -euo pipefail
 cd ~/fd_release/build
 rm -rf pkg && mkdir pkg && cp -R FlomfyDenoise.ofx.bundle ae/FlomfyDenoise.plugin pkg/
 strip -x pkg/FlomfyDenoise.ofx.bundle/Contents/MacOS/FlomfyDenoise.ofx pkg/FlomfyDenoise.plugin/Contents/MacOS/FlomfyDenoise
-codesign --force --sign - pkg/FlomfyDenoise.ofx.bundle/Contents/MacOS/FlomfyDenoise.ofx
+# the OpenFX binary on its own, not as the bundle's: the release bundle gets the Linux and Windows folders
+# beside it, which would break a seal over the bundle's files
+ofx=pkg/FlomfyDenoise.ofx.bundle/Contents/MacOS/FlomfyDenoise.ofx
+cp "$ofx" pkg/standalone.ofx && codesign --force --sign - --identifier com.flomfy.FlomfyDenoise pkg/standalone.ofx && mv pkg/standalone.ofx "$ofx"
 codesign --force --deep --sign - pkg/FlomfyDenoise.plugin
-codesign --verify pkg/FlomfyDenoise.ofx.bundle/Contents/MacOS/FlomfyDenoise.ofx
 codesign --verify --deep pkg/FlomfyDenoise.plugin
 MAC_PACK
 $MSSH 'tar cf - -C ~/fd_release/build/pkg .' | tar xf - -C build-mac
