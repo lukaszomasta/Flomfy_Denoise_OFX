@@ -36,11 +36,13 @@ reports the project's range, which a plate need not share.
 | --- | --- | --- | --- |
 | Linux x86-64 | CUDA | Rocky 9, gcc 11, CUDA 13.0 | the Flame boxes' platform |
 | Windows x64 | CUDA | Visual Studio 2022 Build Tools, CUDA 13.0.1 (`tools/windows`) | C++ runtime linked in |
-| macOS (universal) | CPU now, Metal to come | Apple clang (`docs/MAC.md`) | no CUDA on macOS |
+| macOS (universal: Apple silicon + Intel) | Metal | Apple clang, Command Line Tools only (`docs/MAC.md`) | macOS 11 or newer |
 
 The CUDA runtime is linked in; the GPU needs an NVIDIA driver that supports CUDA 13 (R580 or newer), Turing
-(RTX 20xx) or newer. Without a usable GPU the plugin runs on the CPU (about 6x slower). `FLOMFY_DENOISE_CPU=1`
-forces the CPU, `FLOMFY_DENOISE_GPU=<n>` picks the GPU.
+(RTX 20xx) or newer. On macOS the Metal path runs on any Metal GPU; its kernels (`src/fd_metal.metal`) are built
+into the plugin as text and compiled the first time it renders (about half a second), so building it needs no
+Xcode. Without a usable GPU the plugin runs on the CPU (about 6x slower). `FLOMFY_DENOISE_CPU=1` forces the CPU,
+`FLOMFY_DENOISE_GPU=<n>` picks the GPU.
 
 The OpenFX SDK is a submodule in `external/openfx` (AcademySoftwareFoundation/openfx, BSD): clone with
 `--recursive`, or run `git submodule update --init`.
@@ -85,11 +87,12 @@ notices are in `Contents/Resources`.
 
 ### Making a release
 
-Releases are built on the maintainer's machines (Linux here, Windows in a VM, macOS on a Mac), each build
-checked with `tools/check_ref.py`. `tools/release.sh v1.1.0` builds, checks and packages into
-`release/v1.1.0/`; `tools/release.sh v1.1.0 --upload` then uploads those packages, unchanged, as a **draft**
-release described by `docs/releases/v1.1.0.md` (run again, it only updates the description). Test the
-draft, then publish it on GitHub. Published releases cannot be changed (immutable releases). A local bundle from your own builds: `tools/make_dist.sh` (Linux, macOS) and
+Releases are built on the maintainer's machines and each build checked with `tools/check_ref.py`:
+`tools/release.sh v1.1.0` builds Linux here, Windows in a VM and macOS on a Mac (both over SSH) from the same
+commit, checks them, and packages them into `release/v1.1.0/`; `tools/release.sh v1.1.0 --upload` then uploads
+those packages, unchanged, as a **draft** release described by `docs/releases/v1.1.0.md` (run again, it only
+updates the description). Test the draft, then publish it on GitHub. Published releases cannot be changed
+(immutable releases). A local bundle from your own builds: `tools/make_dist.sh` (Linux, macOS) and
 `tools/make_dist.ps1` (Windows) put their platform into `dist/` (not in git).
 
 ## After Effects / Premiere Pro
@@ -115,6 +118,9 @@ plugin the way After Effects does).
 
 Nuke 17, half-float EXR plate, a frame after the first: 0.92 s, 0.82 s with `keep frames on GPU`
 (the version before took 1.7 s). CPU about 6 s.
+
+Apple M1 (8 GB), `fd_cli` on a 3840 x 2160 float clip, the same settings: 3.9 s on Metal, 20 s on the CPU
+(1920 x 1080: 1.6 s and 3.8 s).
 
 The host's images go to the GPU as they are (8-bit, 16-bit, half or float, RGB; alpha left out) through
 pinned memory, and are converted there; the noise statistics download only the ~400k pixels they sample.

@@ -73,7 +73,7 @@ Img denoise_cpu(const Img& ref, const std::vector<Neighbour>& nb, const Params& 
                 const std::function<bool()>& cancelled);
 
 // The GPU path: one file per platform provides these (fd_cuda.cu: CUDA on Linux / Windows; fd_metal.mm: Metal
-// on macOS; fd_nocuda.cpp: none). False when there is no usable GPU (err says why); then the CPU path runs.
+// on macOS; fd_nogpu.cpp: none). False when there is no usable GPU (err says why); then the CPU path runs.
 // The FrameCache class (fd_core.h) is defined by the same file.
 bool gpu_available(std::string* err);
 bool denoise_gpu(const HostImage& ref, const std::vector<Frame>& nb, const Params& p,

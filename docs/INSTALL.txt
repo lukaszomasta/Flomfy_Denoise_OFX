@@ -3,31 +3,49 @@ Flomfy Denoise: installing
 
 Check the zip first: its SHA-256 must match SHA256SUMS.txt on the release page.
   Linux:   sha256sum -c SHA256SUMS.txt
+  macOS:   shasum -a 256 -c SHA256SUMS.txt
   Windows: Get-FileHash <zip>   (PowerShell; compare with SHA256SUMS.txt)
 
 OpenFX plugin (Nuke, Flame, DaVinci Resolve / Fusion, ...)
 ----------------------------------------------------------
-Copy the whole FlomfyDenoise.ofx.bundle folder (Linux and Windows are both inside; each host loads its own):
+Copy the whole FlomfyDenoise.ofx.bundle folder (Linux, Windows and macOS are all inside; each host loads its
+own):
 
   Linux:    /usr/OFX/Plugins
   Windows:  C:\Program Files\Common Files\OFX\Plugins   (needs administrator)
+  macOS:    /Library/OFX/Plugins                       (needs administrator)
 
 Without administrator rights: put the bundle in any folder and point the OFX_PLUGIN_PATH environment
 variable at that folder (Nuke reads it; Resolve only reads the folder above).
 Restart the host. Nuke: OFXcom.flomfy.FlomfyDenoise_v1, in the Flomfy menu.
 
-After Effects / Premiere Pro plugin (Windows)
----------------------------------------------
-Copy FlomfyDenoise.aex to
+After Effects / Premiere Pro plugin (Windows, macOS)
+----------------------------------------------------
+Windows: copy Windows\FlomfyDenoise.aex to
 
   C:\Program Files\Adobe\Common\Plug-ins\7.0\MediaCore   (needs administrator)
 
+macOS: copy the folder macOS/FlomfyDenoise.plugin to
+
+  /Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore   (needs administrator)
+
 Restart After Effects: Effect > Flomfy > Flomfy Denoise.
+
+Not code-signed
+---------------
+The plugin is free and not signed by a paid certificate.
+  Windows: before extracting, right-click the zip > Properties > tick Unblock.
+  macOS:   the binaries carry an ad-hoc signature only, and a downloaded copy is quarantined. After checking the
+           checksum, clear the quarantine of what you installed, e.g. in Terminal:
+             sudo xattr -dr com.apple.quarantine /Library/OFX/Plugins/FlomfyDenoise.ofx.bundle
+             sudo xattr -dr com.apple.quarantine "/Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/FlomfyDenoise.plugin"
 
 GPU
 ---
-An NVIDIA GPU (RTX 20xx / Turing or newer) with a driver for CUDA 13 (R580 or newer) is used when there is
-one; otherwise the plugin runs on the CPU (several times slower). Nothing else needs installing.
+Linux and Windows: an NVIDIA GPU (RTX 20xx / Turing or newer) with a driver for CUDA 13 (R580 or newer) is used
+when there is one. macOS (Apple silicon or Intel, macOS 11 or newer): the Metal GPU is used; its code is compiled
+the first time the plugin renders (about half a second). Without a usable GPU the plugin runs on the CPU (several
+times slower). Nothing else needs installing.
 
 The plugin opens no network connections and writes no files.
 Licence: MIT (LICENSE.txt). Third-party notices: THIRD_PARTY_NOTICES.txt.

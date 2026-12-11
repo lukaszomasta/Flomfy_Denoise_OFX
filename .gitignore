@@ -2,6 +2,7 @@ build/
 scratch/
 *.raw
 build-win/
+build-mac/
 !tests/data/*.raw
 dist/
 release/

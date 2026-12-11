@@ -5,7 +5,7 @@
 param([string]$Repo = '\\host.lan\Data', [string]$Src = 'C:\src\Flomfy_Denoise_OFX', [string]$Build = 'C:\build\win',
       [string]$AeSdk = '')
 $ErrorActionPreference = 'Stop'
-robocopy $Repo $Src /MIR /XD .git build build-win build-release release scratch dist /NFL /NDL /NJH /NJS /NP | Out-Null
+robocopy $Repo $Src /MIR /XD .git build build-win build-mac build-release release scratch dist /NFL /NDL /NJH /NJS /NP | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "copy failed: $LASTEXITCODE" }
 $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
 $cuda = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0'
