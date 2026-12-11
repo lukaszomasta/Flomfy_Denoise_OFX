@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.18)
 
-# Linux (gcc), Windows (MSVC) and macOS (clang). CUDA on Linux and Windows; macOS builds the CPU path.
+# Linux (gcc), Windows (MSVC) and macOS (clang). GPU: CUDA on Linux and Windows, Metal on macOS.
 if(APPLE)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "")
   if(NOT CMAKE_OSX_ARCHITECTURES)
@@ -19,6 +19,12 @@ else()
   set(FD_CUDA_DEFAULT ON)
 endif()
 option(FD_CUDA "Build the CUDA path (falls back to the CPU at run time when there is no GPU)" ${FD_CUDA_DEFAULT})
+# macOS: the Metal path (Apple silicon and Intel Macs with a Metal GPU; falls back to the CPU likewise)
+include(CMakeDependentOption)
+cmake_dependent_option(FD_METAL "Build the Metal path (macOS)" ON "APPLE" OFF)
+if(FD_METAL)
+  enable_language(OBJCXX)
+endif()
 if(FD_CUDA)
   # Turing (RTX 20xx) .. Blackwell, plus PTX for newer cards
   set(CMAKE_CUDA_ARCHITECTURES 75-real 80-real 86-real 89-real 90-real 100-real 120)
@@ -50,6 +56,11 @@ else()
   if(NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     list(APPEND FD_OPT -march=x86-64-v2 -mtune=generic)
   endif()
+  if(APPLE)
+    # clang fuses a * b + c on arm64 by default, which rounds differently from the other platforms (x86-64-v2
+    # has no FMA): off, arm64 lands within 1e-5 of the reference like the rest, at no cost in speed
+    list(APPEND FD_OPT -ffp-contract=off)
+  endif()
 endif()
 
 set(OFX ${CMAKE_SOURCE_DIR}/external/openfx)
@@ -66,11 +77,22 @@ set(SUPPORT_SOURCES
 # the denoise core, also used by the test driver
 add_library(fd_core STATIC src/fd_core.cpp)
 set_target_properties(fd_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_compile_options(fd_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${FD_OPT}>)
+target_compile_options(fd_core PRIVATE $<$<COMPILE_LANGUAGE:CXX,OBJCXX>:${FD_OPT}>)
 target_link_libraries(fd_core PUBLIC Threads::Threads)
 if(FD_CUDA)
   target_sources(fd_core PRIVATE src/fd_cuda.cu)
   target_compile_options(fd_core PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
+elseif(FD_METAL)
+  # the kernels go in as text, compiled by the Metal framework at run time: no Metal compiler (Xcode) needed
+  set(FD_METAL_SRC ${CMAKE_BINARY_DIR}/fd_metal_source.cpp)
+  add_custom_command(OUTPUT ${FD_METAL_SRC}
+    COMMAND ${CMAKE_COMMAND} -DIN=${CMAKE_SOURCE_DIR}/src/fd_metal.metal -DOUT=${FD_METAL_SRC} -DNAME=metal_source
+            -P ${CMAKE_SOURCE_DIR}/cmake/embed_text.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/src/fd_metal.metal ${CMAKE_SOURCE_DIR}/cmake/embed_text.cmake
+    COMMENT "Embedding the Metal kernels")
+  target_sources(fd_core PRIVATE src/fd_metal.mm ${FD_METAL_SRC})
+  set_source_files_properties(src/fd_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+  target_link_libraries(fd_core PUBLIC "-framework Metal" "-framework Foundation")
 else()
   target_sources(fd_core PRIVATE src/fd_nogpu.cpp)
 endif()
